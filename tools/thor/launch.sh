@@ -22,4 +22,21 @@ for name in wayland libdecor libxkbcommon vulkan-loader alsa-lib libpulseaudio p
         LD_LIBRARY_PATH+=":$dir"
     done
 done
-exec ./larecomp --game_data_root="$MCLA_GAME_DATA" --larecomp.shader_pack_threads=3 "$@"
+# Snapdragon 8 Gen 2: keep the prime core available to the system. The
+# efficiency cluster can take audio, I/O and other background workers.
+mobile=()
+if [[ ${LARECOMP_MOBILE:-1} == 1 ]]; then
+    taskset -pc 0-6 "$$" >/dev/null
+    mobile=(
+        --larecomp.fps_limit=30
+        --larecomp.mcla_gpu_resolution_scale="${LARECOMP_SCALE:-0.75}"
+        --larecomp.mcla_gpu_msaa=off
+        --larecomp.mcla_gpu_shadow_resolution=game
+        --larecomp.mcla_gpu_shadow_filter=game
+        --larecomp.mcla_gpu_ao=off
+        --larecomp.mcla_gpu_ssr=off
+        --larecomp.mcla_gpu_volumetrics=off
+        --larecomp.perf_fast_vehicle_shadows=true
+    )
+fi
+exec ./larecomp --game_data_root="$MCLA_GAME_DATA" --larecomp.shader_pack_threads=3 "${mobile[@]}" "$@"

@@ -44,3 +44,19 @@ positions (bottom A, right B, left X, top Y). The session's older GUID falls
 back to swapped X and Y on this SDL build. The launcher also disables the
 Nova MangoHud overlay for this game because version 0.8.4 crashed in its
 Wayland keyboard handler during virtual keyboard input.
+
+## Thor power settings
+
+The Thor launcher defaults to a 30 FPS cap and 960×540 internal rendering
+on the 1920×1080 panel. It disables host MSAA, extra ambient occlusion,
+screen-space reflections and volumetric lighting. It retains the game's
+shadow maps and reduces the detail used to cast vehicle shadows.
+The game can use CPUs 0–6 on the Snapdragon 8 Gen 2, leaving the prime core
+out of its affinity mask. These changes are per game and leave fan control,
+thermal limits and system clocks alone.
+
+Set `LARECOMP_SCALE` to `1.0` in the Nova game's environment for 1280×720,
+or set `LARECOMP_MOBILE` to `0` to use the original graphics settings and
+Nova's CPU mask. Restart the game after changing either value. The scale
+is relative to the original 720p game. The mobile options are passed on
+each launch, so in-game changes to those options may reset on restart.
