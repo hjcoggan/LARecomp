@@ -75,6 +75,7 @@
 #include "input_layout.h"
 #include "region_index.h"
 #include "render_cpu.h"
+#include "shadow_cull_rules.h"
 #include "topology.h"
 #include "upload.h"
 
@@ -161,6 +162,14 @@ class GeometryCache {
   // themselves when it moves (car_frame.h mesh_key). 0: the cache holds no region of exactly that range (nothing drew from it yet).
   // Valid right after the range was used by Prepare.
   uint64_t RangeStamp(uint32_t start, uint32_t length) const;
+
+  // Prototype host-side shadow culling: object-space AABB of the draw's
+  // POSITION stream in guest bytes (big-endian floats). Fails closed (false)
+  // for computed-fetch/inline draws, skinned declarations, resolve-memory
+  // streams, unreadable/out-of-range data or non-finite positions. Valid after
+  // Prepare; reads guest memory again (count-only measurement path).
+  bool ShadowPositionBounds(const DrawView& view, const InputLayout& layout, bool computed_fetch,
+                            shadow_cull::Aabb* out);
 
   // Regions unused for this many frames give their device memory back.
   static constexpr uint64_t kEvictFrames = 600;

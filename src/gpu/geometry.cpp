@@ -344,6 +344,82 @@ uint64_t GeometryCache::RangeStamp(uint32_t start, uint32_t length) const {
   return stamp != 0 ? stamp : 1;
 }
 
+bool GeometryCache::ShadowPositionBounds(const DrawView& view, const InputLayout& layout,
+                                         bool computed_fetch, shadow_cull::Aabb* out) {
+  if (out) *out = shadow_cull::Aabb{};
+  if (!out || !memory_ || computed_fetch || layout.streams.empty()) return false;
+  const DrawRecord& r = view.record();
+  if (r.kind == DrawKind::kInline) return false;
+  // Skinned declarations (BLENDINDICES) move vertices through the palette, so
+  // object-space positions are not the world positions the draw will write.
+  for (uint32_t k = 0; k < r.decl_count; ++k) {
+    const nfx::DeclarationElement e = nfx::ReadDeclarationElement(view.decl_records(), k);
+    if (e.stream == 0xFF) break;
+    if (e.usage == 2) return false;
+  }
+  const StreamPlan* plan = nullptr;
+  for (const StreamPlan& p : layout.streams) {
+    if (p.position_offset >= 0) {
+      plan = &p;
+      break;
+    }
+  }
+  if (!plan || plan->stride == 0) return false;
+  uint32_t address = 0, size = 0;
+  Result failure = Result::kOk;
+  std::string detail;
+  if (!StreamSource(view, *plan, &address, &size, &failure, &detail)) return false;
+  if (resolve_memory_ && resolve_memory_->HoldsRange(address, size)) return false;
+  const uint32_t stride = plan->stride;
+  if (size < stride) return false;
+  const uint64_t available = size / stride;
+
+  auto read_bounds = [&](uint64_t first_vertex, uint64_t vertex_count) -> bool {
+    if (vertex_count == 0 || first_vertex + vertex_count > available) return false;
+    const uint64_t byte_start = first_vertex * stride;
+    const uint64_t byte_len = vertex_count * stride;
+    if (byte_start > size || byte_len > size - byte_start || byte_len > 0xFFFFFFFFull) {
+      return false;
+    }
+    const uint8_t* src = memory_->Read(address + uint32_t(byte_start), uint32_t(byte_len));
+    if (!src) return false;
+    *out = shadow_cull::BoundsFromPositions(src, byte_len, stride, plan->position_offset, 0,
+                                            uint32_t(vertex_count), true);
+    return out->valid;
+  };
+
+  if (r.kind == DrawKind::kAuto) {
+    return read_bounds(uint64_t(r.start), uint64_t(r.count));
+  }
+  if (r.kind == DrawKind::kIndexed) {
+    if (r.count == 0) return false;
+    const bool index32 = (r.index_dword0 & 0x80000000u) != 0;
+    const uint32_t endian = (r.index_dword0 >> 29) & 3u;
+    const uint32_t isize = index32 ? 4u : 2u;
+    const uint32_t iaddress = GuestMemory::ToPhysical(r.index_address) + r.start * isize;
+    if ((endian == kEndian8in32 || endian == kEndian16in32) && (iaddress & 3u) != 0) return false;
+    if (resolve_memory_ && resolve_memory_->HoldsRange(iaddress, r.count * isize)) return false;
+    if (!ReadIndices(iaddress, r.count, index32, endian, &failure)) return false;
+    bool have = false;
+    uint32_t min_v = 0, max_v = 0;
+    for (uint32_t idx : scratch_indices_) {
+      const int64_t v = int64_t(idx) + int64_t(r.base_vertex);
+      if (v < 0 || uint64_t(v) >= available) return false;
+      const uint32_t vu = uint32_t(v);
+      if (!have) {
+        min_v = max_v = vu;
+        have = true;
+      } else {
+        min_v = std::min(min_v, vu);
+        max_v = std::max(max_v, vu);
+      }
+    }
+    if (!have) return false;
+    return read_bounds(min_v, uint64_t(max_v - min_v + 1));
+  }
+  return false;
+}
+
 void GeometryCache::Convert(const Interpretation& how, const uint8_t* src, uint32_t length,
                             uint8_t* dst, View& view) {
   // Built in cached memory, read there, written to the ring once (geometry.h).

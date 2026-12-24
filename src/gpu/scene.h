@@ -817,6 +817,13 @@ class Scene {
     uint64_t pipelines_created = 0;
     uint64_t pipelines_failed = 0;
     uint64_t pipeline_create_ns = 0;
+    // Prototype host-side shadow cull measurement (LARECOMP_SHADOW_CULL=1 count-only).
+    uint64_t shadow_cull_tested = 0;
+    uint64_t shadow_cull_outside = 0;
+    uint64_t shadow_cull_culled = 0;
+    uint64_t shadow_cull_kept = 0;
+    uint64_t shadow_cull_bail_bounds = 0;
+    uint64_t shadow_cull_bail_matrix = 0;
   };
   void Add(Stats& into, const Stats& from) const;
   Stats window_;
@@ -993,6 +1000,7 @@ class Scene {
   bool mirror_class_ = false;
   bool mirror_frame_seen_ = false;
   bool census_scale_ = false;     // mcla_gpu_census_scale, read at start
+  shadow_cull::Mode shadow_cull_mode_ = shadow_cull::Mode::kOff;  // LARECOMP_SHADOW_CULL, count-only prototype
   std::unordered_set<uint64_t> census_scale_logged_;  // NoteScaleRead's cases (the first 64)
   uint64_t lap_ = 0;
   std::array<uint64_t, size_t(Stage::kCount)> stage_cycles_{};
