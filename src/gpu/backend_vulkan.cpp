@@ -280,7 +280,11 @@ std::string RequirementProblem(plume::RenderDevice* device) {
         "(descriptorBindingSampledImageUpdateAfterBind)");
   // The host passes, the resolve conversions and the ambient occlusion bind four texture sets and
   // one more (set 0 to 4); the Vulkan minimum is 4.
+#if defined(__linux__) && defined(__aarch64__)
+  lacks(limits.maxBoundDescriptorSets >= 4, "four bound descriptor sets (maxBoundDescriptorSets)");
+#else
   lacks(limits.maxBoundDescriptorSets >= 5, "five bound descriptor sets (maxBoundDescriptorSets)");
+#endif
   return missing.empty() ? std::string() : "it lacks " + missing;
 }
 

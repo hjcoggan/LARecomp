@@ -7,6 +7,7 @@
 #include "stream.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <thread>
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -44,7 +45,23 @@ constexpr std::chrono::microseconds kSpinBeforeSleep{200};
 // delay of the render thread.
 constexpr std::chrono::microseconds kSpinBeforeSleepFewCores{50};
 
+// Handhelds can have eight cores but only three sustained performance
+// cores. Avoid a sched_yield syscall for every poll and park sooner on
+// empty batches. The normal condition-variable handshake stays unchanged.
+bool MobileWaits() {
+#if defined(__aarch64__) && defined(__linux__)
+  static const bool enabled = [] {
+    const char* value = std::getenv("LARECOMP_MOBILE_WAITS");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
+
 std::chrono::microseconds SpinBeforeSleep() {
+  if (MobileWaits()) return std::chrono::microseconds{15};
   static const std::chrono::microseconds spin =
       ::mc::FewLogicalProcessors() ? kSpinBeforeSleepFewCores : kSpinBeforeSleep;
   return spin;
@@ -59,6 +76,7 @@ std::chrono::microseconds SpinBeforeSleep() {
 constexpr std::chrono::microseconds kSpinWaitExecuted{100};
 
 std::chrono::microseconds SpinWaitExecuted() {
+  if (MobileWaits()) return std::chrono::microseconds{0};
   static const std::chrono::microseconds spin =
       ::mc::FewLogicalProcessors() ? std::chrono::microseconds{0} : kSpinWaitExecuted;
   return spin;
@@ -67,6 +85,12 @@ std::chrono::microseconds SpinWaitExecuted() {
 inline void CpuRelax() {
 #if defined(_M_X64) || defined(__x86_64__)
   _mm_pause();
+#elif defined(__aarch64__) && defined(__linux__)
+  if (MobileWaits()) {
+    __builtin_arm_yield();
+  } else {
+    std::this_thread::yield();
+  }
 #else
   std::this_thread::yield();
 #endif

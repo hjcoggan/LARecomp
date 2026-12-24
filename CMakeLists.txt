@@ -2033,6 +2033,9 @@ else()
             set(PLUME_SDL_VULKAN_ENABLED ON CACHE BOOL "" FORCE)
         endif()
         add_subdirectory(thirdparty/plume EXCLUDE_FROM_ALL)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            include(cmake/CompactPlume.cmake)
+        endif()
         # Defines DIRECTX_DXC_TOOL. Skipped if something else already brought
         # the same dxc-bin in (an in-tree XenosRecomp carries it too).
         if(NOT TARGET Microsoft::DirectXShaderCompiler)

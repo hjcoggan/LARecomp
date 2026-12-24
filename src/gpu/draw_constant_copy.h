@@ -6,6 +6,8 @@
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace mcla::gpu {
@@ -35,6 +37,11 @@ inline void CopyChangedConstantBlocks(const uint8_t* bank, uint8_t* shadow,
     _mm_storeu_si128(reinterpret_cast<__m128i*>(saved + 16), b);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(saved + 32), c);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(saved + 48), d);
+#elif defined(__aarch64__)
+    // Read guest memory once for both the packed record and its shadow.
+    const auto block = vld1q_u8_x4(src);
+    vst1q_u8_x4(dst, block);
+    vst1q_u8_x4(saved, block);
 #else
     std::memcpy(dst, src, kDrawConstantBlockBytes);
     std::memcpy(saved, src, kDrawConstantBlockBytes);

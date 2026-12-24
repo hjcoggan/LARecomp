@@ -15,6 +15,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #include "settings/larecomp_settings.h"
@@ -118,7 +120,19 @@ bool g_swap_scalar = false;
 }  // namespace
 
 void SwapBankToHost(const uint8_t* guest_bank, uint8_t* host_out) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__aarch64__)
+  if (!g_swap_scalar) {
+    // Reverse bytes within each 32-bit lane. Load a cache line before writing
+    // to the mapped GPU ring, without assuming alignment or float encodings.
+    static_assert(guest::kConstantBankBytes % 64 == 0);
+    for (uint32_t i = 0; i < guest::kConstantBankBytes; i += 64) {
+      auto v = vld1q_u8_x4(guest_bank + i);
+      for (auto& lane : v.val) lane = vrev32q_u8(lane);
+      vst1q_u8_x4(host_out + i, v);
+    }
+    return;
+  }
+#elif defined(__x86_64__) || defined(_M_X64)
   if (!g_swap_scalar) {
     // 16 bytes at a time into the upload ring (write-combined memory takes
     // whole 16-byte stores far better than 4-byte ones): the bytes of each

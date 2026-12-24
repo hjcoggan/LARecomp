@@ -1,0 +1,146 @@
+--- plume_vulkan.cpp
++++ plume_vulkan.cpp
+@@ -13,6 +13,8 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <climits>
++#include <mutex>
++#include "compact_sets.h"
+ #include <unordered_map>
+ 
+ #if PLUME_SDL_VULKAN_ENABLED
+@@ -1340,7 +1342,30 @@
+         thread_local std::vector<VkDescriptorSetLayout> setLayoutHandles;
+         setLayoutHandles.clear();
+ 
++        const auto limit = device->physicalDeviceProperties.limits.maxBoundDescriptorSets;
++        // Only the four-set devices (Adreno 650) need compaction: a layout
++        // may legally hold more sets than maxBoundDescriptorSets, so other
++        // devices (e.g. the Thor's seven) keep the upstream path.
++        const bool compact = limit == 4 && desc.descriptorSetDescsCount > 4 &&
++                             desc.descriptorSetDescsCount <= 7;
++        if (compact) {
++            // Only LARecomp host passes with four aliases of the texture heap.
++            for (unsigned i = 0; i < 4; ++i) {
++                const auto &set = desc.descriptorSetDescs[i];
++                if (!set.lastRangeIsBoundless || set.descriptorRangesCount != 1 ||
++                    set.descriptorRanges[0].type != RenderDescriptorRangeType::TEXTURE ||
++                    set.descriptorRanges[0].binding != 0 ||
++                    set.descriptorRanges[0].count != desc.descriptorSetDescs[0].descriptorRanges[0].count) {
++                    fprintf(stderr, "Unsupported oversized pipeline layout (%u sets, slot %u).\n", desc.descriptorSetDescsCount, i);
++                    return;
++                }
++            }
++        }
+         for (uint32_t i = 0; i < desc.descriptorSetDescsCount; i++) {
++            if (compact && i > 0 && i < 4) {
++                descriptorSetLayouts.emplace_back(nullptr);
++                continue;
++            }
+             VulkanDescriptorSetLayout *setLayout = new VulkanDescriptorSetLayout(device, desc.descriptorSetDescs[i]);
+             descriptorSetLayouts.emplace_back(setLayout);
+             setLayoutHandles.emplace_back(setLayout->vk);
+@@ -1400,6 +1425,43 @@
+         setObjectName(device->vk, VK_OBJECT_TYPE_SHADER_MODULE, uint64_t(vk), name);
+     }
+ 
++    // A shader can be shared by different layouts. Build its compact
++    // variant once, only when a pipeline with the alias layout needs it.
++    struct CompactShader final : VulkanShader {
++        mutable std::once_flag once;
++        mutable std::vector<uint32_t> words;
++        mutable VkShaderModule compact = VK_NULL_HANDLE;
++
++        CompactShader(VulkanDevice *dev, const void *data, uint64_t size, const char *entry, RenderShaderFormat fmt)
++            : VulkanShader(dev, data, size, entry, fmt), words(size / 4) {
++            memcpy(words.data(), data, words.size() * 4);
++        }
++        ~CompactShader() override {
++            if (compact) vkDestroyShaderModule(device->vk, compact, nullptr);
++        }
++        VkShaderModule module() const {
++            std::call_once(once, [this] {
++                if (!mcla::gpu::compact_sets::Remap(words.data(), words.size())) return;
++                VkShaderModuleCreateInfo info = {};
++                info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++                info.pCode = words.data();
++                info.codeSize = words.size() * 4;
++                if (vkCreateShaderModule(device->vk, &info, nullptr, &compact) != VK_SUCCESS)
++                    compact = VK_NULL_HANDLE;
++                std::vector<uint32_t>().swap(words);
++            });
++            return compact;
++        }
++    };
++
++    static bool compactLayout(const VulkanPipelineLayout *layout) {
++        return layout->descriptorSetLayouts.size() > 1 && !layout->descriptorSetLayouts[1];
++    }
++    static VkShaderModule moduleFor(const VulkanShader *shader, const RenderPipelineLayout *layout) {
++        return compactLayout(static_cast<const VulkanPipelineLayout *>(layout))
++            ? static_cast<const CompactShader *>(shader)->module() : shader->vk;
++    }
++
+     // VulkanSampler
+ 
+     VulkanSampler::VulkanSampler(VulkanDevice *device, const RenderSamplerDesc &desc) {
+@@ -1466,7 +1528,8 @@
+         VkPipelineShaderStageCreateInfo stageInfo = {};
+         stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+         stageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+-        stageInfo.module = computeShader->vk;
++        stageInfo.module = moduleFor(computeShader, desc.pipelineLayout);
++        if (!stageInfo.module) return;
+         stageInfo.pName = computeShader->entryPointName.c_str();
+         stageInfo.pSpecializationInfo = (specInfo.mapEntryCount > 0) ? &specInfo : nullptr;
+ 
+@@ -1517,7 +1580,8 @@
+             VkPipelineShaderStageCreateInfo stageInfo = {};
+             stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+             stageInfo.stage = VK_SHADER_STAGE_VERTEX_BIT;
+-            stageInfo.module = vertexShader->vk;
++            stageInfo.module = moduleFor(vertexShader, desc.pipelineLayout);
++            if (!stageInfo.module) return;
+             stageInfo.pName = vertexShader->entryPointName.c_str();
+             stageInfo.pSpecializationInfo = pSpecInfo;
+             stages.emplace_back(stageInfo);
+@@ -1528,7 +1592,8 @@
+             VkPipelineShaderStageCreateInfo stageInfo = {};
+             stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+             stageInfo.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+-            stageInfo.module = geometryShader->vk;
++            stageInfo.module = moduleFor(geometryShader, desc.pipelineLayout);
++            if (!stageInfo.module) return;
+             stageInfo.pName = geometryShader->entryPointName.c_str();
+             stageInfo.pSpecializationInfo = pSpecInfo;
+             stages.emplace_back(stageInfo);
+@@ -1539,7 +1604,8 @@
+             VkPipelineShaderStageCreateInfo stageInfo = {};
+             stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+             stageInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+-            stageInfo.module = pixelShader->vk;
++            stageInfo.module = moduleFor(pixelShader, desc.pipelineLayout);
++            if (!stageInfo.module) return;
+             stageInfo.pName = pixelShader->entryPointName.c_str();
+             stageInfo.pSpecializationInfo = pSpecInfo;
+             stages.emplace_back(stageInfo);
+@@ -3864,6 +3930,10 @@
+         assert(setIndex < pipelineLayout->descriptorSetLayouts.size());
+ 
+         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
++        if (compactLayout(pipelineLayout)) {
++            if (setIndex > 0 && setIndex < 4) return;
++            setIndex = mcla::gpu::compact_sets::Physical(setIndex);
++        }
+         vkCmdBindDescriptorSets(vk, bindPoint, pipelineLayout->vk, setIndex, 1, &interfaceSet->vk, 0, nullptr);
+     }
+ 
+@@ -4802,6 +4872,8 @@
+     }
+ 
+     std::unique_ptr<RenderShader> VulkanDevice::createShader(const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format) {
++        if (physicalDeviceProperties.limits.maxBoundDescriptorSets == 4)
++            return std::make_unique<CompactShader>(this, data, size, entryPointName, format);
+         return std::make_unique<VulkanShader>(this, data, size, entryPointName, format);
+     }
+ 

@@ -17,8 +17,10 @@
 
 // SSSE3 (pshufb) for the byte swaps. The renderer's objects are built with -msse4.1 on x86-64
 // (rexglue_apply_target_settings in src/gpu/CMakeLists.txt), which includes SSSE3, and the SDK
-// the game runs on needs the same: no run-time dispatch. Without it (ARM, an x86 build without the
-// flag) the same loops run on 64-bit integer operations.
+// the game runs on needs the same. AArch64 has NEON. Other targets use integer operations.
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #if defined(__SSSE3__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
 #include <tmmintrin.h>
 #define MCLA_TEXTURE_DECODE_SSSE3 1
@@ -361,7 +363,26 @@ inline __m128i SwapMask() {
 // swap units).
 template <uint32_t kRunBytes, uint32_t kMode, bool kSimd>
 inline void CopyRun(uint8_t* dst, const uint8_t* src) {
-#if MCLA_TEXTURE_DECODE_SSSE3
+#if defined(__aarch64__)
+  if constexpr (kSimd) {
+    static_assert(kRunBytes == 8 || kRunBytes == 16);
+    // A tiled run can end at the last readable byte. Never widen an 8-byte load.
+    if constexpr (kRunBytes == 16) {
+      auto v = vld1q_u8(src);
+      if constexpr (kMode == kSwap8in16) v = vrev16q_u8(v);
+      if constexpr (kMode == kSwap8in32) v = vrev32q_u8(v);
+      if constexpr (kMode == kSwap16in32) v = vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(v)));
+      vst1q_u8(dst, v);
+    } else {
+      auto v = vld1_u8(src);
+      if constexpr (kMode == kSwap8in16) v = vrev16_u8(v);
+      if constexpr (kMode == kSwap8in32) v = vrev32_u8(v);
+      if constexpr (kMode == kSwap16in32) v = vreinterpret_u8_u16(vrev32_u16(vreinterpret_u16_u8(v)));
+      vst1_u8(dst, v);
+    }
+    return;
+  }
+#elif MCLA_TEXTURE_DECODE_SSSE3
   if constexpr (kSimd) {
     __m128i v;
     if constexpr (kRunBytes == 16) {
@@ -504,7 +525,11 @@ inline void SwapCopyRow(uint8_t* dst, const uint8_t* data, uint32_t offset, uint
   } else {
     uint32_t i = 0;
     if ((offset & 3u) == 0) {
-#if MCLA_TEXTURE_DECODE_SSSE3
+#if defined(__aarch64__)
+      if constexpr (kSimd) {
+        for (; bytes - i >= 16; i += 16) CopyRun<16, kMode, true>(dst + i, src + i);
+      }
+#elif MCLA_TEXTURE_DECODE_SSSE3
       if constexpr (kSimd) {
         const __m128i mask = SwapMask<kMode>();
         for (; i + 16 <= bytes; i += 16) {
