@@ -34,10 +34,25 @@ done
 mobile=()
 if [[ ${LARECOMP_MOBILE:-1} == 1 ]]; then
     export LARECOMP_MOBILE_WAITS="${LARECOMP_MOBILE_WAITS:-1}"
-    taskset -pc 0-6 "$$" >/dev/null
+    # Default keeps the prime core (7) free for the system; LARECOMP_CPUS=3-7
+    # puts the render thread on the big/perf clusters instead.
+    taskset -pc "${LARECOMP_CPUS:-0-6}" "$$" >/dev/null
+    if [[ $board == *MANGMI* ]]; then
+        # Adreno 650 needs the lighter profile.
+        mobile_fps=30
+        mobile_scale=0.75
+    else
+        # Measured on the Thor (attract mode, ~50 s): 1.0 scale is ~free vs
+        # 0.75 (fan ~3,000 RPM either way) because the CPU, not the GPU, is
+        # the limit; 40 FPS at 1.0 scale holds its cap at ~3,550 RPM / 72 C,
+        # 45 FPS at ~3,850 RPM / 73 C, 30 FPS at ~3,000 RPM / 67 C. Override
+        # with LARECOMP_SCALE / a trailing --larecomp.fps_limit.
+        mobile_fps=40
+        mobile_scale=1.0
+    fi
     mobile=(
-        --larecomp.fps_limit=30
-        --larecomp.mcla_gpu_resolution_scale="${LARECOMP_SCALE:-0.75}"
+        --larecomp.fps_limit=$mobile_fps
+        --larecomp.mcla_gpu_resolution_scale="${LARECOMP_SCALE:-$mobile_scale}"
         --larecomp.mcla_gpu_msaa=off
         --larecomp.mcla_gpu_shadow_resolution=game
         --larecomp.mcla_gpu_shadow_filter=game
