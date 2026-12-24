@@ -373,6 +373,9 @@ add_executable(larecomp_rt_bench_rules_test EXCLUDE_FROM_ALL rt_bench_rules_test
 # The sun shadow filter's rules (shadow_filter.h: the choice, the taps, the constants) likewise:
 #   cmake --build <dir> --target larecomp_shadow_filter_rules_test, then run src/gpu/larecomp_shadow_filter_rules_test.
 add_executable(larecomp_shadow_filter_rules_test EXCLUDE_FROM_ALL shadow_filter_test.cpp)
+# Host-side shadow-draw culling rules (shadow_cull_rules.h: gate, bounds, frustum, counters) likewise:
+#   cmake --build <dir> --target larecomp_shadow_cull_rules_test, then run src/gpu/larecomp_shadow_cull_rules_test.
+add_executable(larecomp_shadow_cull_rules_test EXCLUDE_FROM_ALL shadow_cull_rules_test.cpp)
 # Where the sun shafts are added and when they fall back (shafts_anchor.h) likewise:
 #   cmake --build <dir> --target larecomp_shafts_anchor_test, then run src/gpu/larecomp_shafts_anchor_test.
 add_executable(larecomp_shafts_anchor_test EXCLUDE_FROM_ALL shafts_anchor_test.cpp)
