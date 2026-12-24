@@ -38,3 +38,9 @@ start builds shaders on the device. To do that step separately, run
 Nova logs to `~/.local/state/nova/logs/larecomp.log` on the handheld.
 The native executable relies on the Nix runtime libraries present on this
 Thor, including Turnip, SDL's Wayland dependencies and the Nix dynamic loader.
+
+The Thor launcher uses the SDL3 GUID observed on the handheld for Xbox
+positions (bottom A, right B, left X, top Y). The session's older GUID falls
+back to swapped X and Y on this SDL build. The launcher also disables the
+Nova MangoHud overlay for this game because version 0.8.4 crashed in its
+Wayland keyboard handler during virtual keyboard input.
