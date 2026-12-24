@@ -23,5 +23,18 @@ Run from this directory. Set JOBS to change the default of 10 parallel jobs.
   go to the game.
 
 The SDK writes libraries to a shared output directory. Run one build at a time.
-The game-dependent compile, final link, first-launch shader packs and gameplay
-still need verification with a dump.
+
+## Deploy to Thor
+
+After building, run `tools/thor/deploy.sh` with the handheld connected over
+USB. It uses the `thor-usb` SSH alias by default. It stages the runtime from
+the build manifest and copies the extracted game data into
+`~/Games/larecomp/gamedata`. It excludes the local User directory and preserves
+remote caches. Stop the game before replacing its runtime.
+
+Launch **Midnight Club: Los Angeles – Complete Edition** from Nova. The first
+start builds shaders on the device. To do that step separately, run
+`ssh thor-usb 'cd ~/Games/larecomp && ./launch.sh --build_shader_packs'`.
+Nova logs to `~/.local/state/nova/logs/larecomp.log` on the handheld.
+The native executable relies on the Nix runtime libraries present on this
+Thor, including Turnip, SDL's Wayland dependencies and the Nix dynamic loader.

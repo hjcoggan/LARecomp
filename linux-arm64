@@ -32,8 +32,8 @@ case ${1:-check} in
     cmake --build "$build-check" -j "$jobs" --target rexglue
     "$sdk/out/linux-arm64/rexglue" codegen larecomp_manifest.toml
     configure "$build" OFF
-    cmake --build "$build" -j "$jobs" --target larecomp
+    cmake --build "$build" -j "$jobs" --target larecomp larecomp_online_tool
     ;;
-  run) exec "$build/larecomp" "${@:2}" ;;
+  run) exec "$build/larecomp" --game_data_root="$MCLA_GAME_DATA" "${@:2}" ;;
   *) echo "Usage: $0 [check|configure|build|run]" >&2; exit 2 ;;
 esac
