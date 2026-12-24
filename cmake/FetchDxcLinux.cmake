@@ -135,7 +135,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 endif()
 
 # Nothing found: the submodule's older dxc, which builds SPIR-V too.
-if(NOT LARECOMP_DXC_LINUX_LIB AND
+if(NOT LARECOMP_DXC_LINUX_LIB AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/dxc-bin/lib/x64/libdxcompiler.so")
     set(LARECOMP_DXC_LINUX_LIB "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/dxc-bin/lib/x64/libdxcompiler.so")
     message(WARNING "larecomp: no DXC ${_dxcl_version} for Linux: the shader packs will be built with the "

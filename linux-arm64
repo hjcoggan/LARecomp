@@ -1,0 +1,39 @@
+#!/usr/bin/env nix-shell
+#!nix-shell shell.nix -i bash
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ $(uname -sm) == "Linux aarch64" ]]
+sdk=$(realpath ../LAR-RXSDK)
+build=out/linux-arm64
+configure() {
+  cmake -S . -B "$1" -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR="$sdk" \
+    -DCMAKE_CXX_FLAGS=-Wno-error=unused-result -DREXGLUE_ENABLE_TRACY=OFF -DLARECOMP_LTO=OFF -DLARECOMP_DLSS_FETCH=OFF \
+    -DLARECOMP_FFX_LINUX_FETCH=OFF -DLARECOMP_DXC_HOST_DIR="$DXC_ROOT" \
+    -DLARECOMP_DXC_LINUX_DIR="$DXC_ROOT" -DLARECOMP_HOST_CHECK="$2"
+}
+jobs=${JOBS:-10}
+export MCLA_GAME_DATA="$(realpath -m ../MCLA_Game_Files)"
+export LD_LIBRARY_PATH="$sdk/out/linux-arm64:$LD_LIBRARY_PATH"
+case ${1:-check} in
+  configure) configure "$build" OFF ;;
+  check)
+    configure "$build-check" ON
+    cmake --build "$build-check" -j "$jobs" --target rexglue larecomp_texture_endian_test larecomp_crash_report_trap_test
+    "$build-check/larecomp_texture_endian_test"
+    "$build-check/larecomp_crash_report_trap_test"
+    cmake --build "$build-check" -j "$jobs" --target larecomp larecomp_gpu rexgpu-xenos-vulkan
+    ;;
+  build)
+    if [[ ! -s "$MCLA_GAME_DATA/default.xex" ]] || ! compgen -G "$MCLA_GAME_DATA/xarchive_*.rpf" >/dev/null; then
+      echo "Expected default.xex and xarchive_*.rpf in $MCLA_GAME_DATA" >&2
+      exit 1
+    fi
+    configure "$build-check" ON
+    cmake --build "$build-check" -j "$jobs" --target rexglue
+    "$sdk/out/linux-arm64/rexglue" codegen larecomp_manifest.toml
+    configure "$build" OFF
+    cmake --build "$build" -j "$jobs" --target larecomp
+    ;;
+  run) exec "$build/larecomp" "${@:2}" ;;
+  *) echo "Usage: $0 [check|configure|build|run]" >&2; exit 2 ;;
+esac

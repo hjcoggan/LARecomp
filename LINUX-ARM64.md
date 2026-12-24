@@ -1,0 +1,27 @@
+# Native Linux ARM64 on NixOS
+
+This local branch starts at LARecomp v1.0.1. Its sibling checkout
+`../LAR-RXSDK` is pinned to the release recipe's commit
+`f1ac211f20ba0c8f0f2daeea7d5f25b612a38f9b`. Both repositories need their
+recursive submodules. The wrapper uses the machine's Nixpkgs via nix-shell,
+Clang 23 and native DXC for both host shaders and runtime shader packs.
+The tested Nixpkgs provided Clang 23.1.5 and DXC 1.10.2611. The build uses
+Vulkan, baseline CPU settings and no DLSS, FidelityFX downloads or ThinLTO.
+
+Run from this directory. Set JOBS to change the default of 10 parallel jobs.
+
+- `./linux-arm64 check` builds the SDK tool, runs the texture byte-order and
+  crash trap tests, and compiles the host subset used by upstream's archive
+  build, the Plume renderer and the SDK Vulkan driver. This local check
+  produces no distributable package and omits game-dependent sources.
+- `./linux-arm64 configure` prepares the full build tree without running codegen.
+- Place the extracted Complete Edition files in `../MCLA_Game_Files/`.
+  Keep the entire disc directory structure, with `default.xex` and the
+  `xarchive_*.rpf` files directly in that folder. Linux filenames are case-sensitive.
+- `./linux-arm64 build` runs code generation and builds the game from source.
+- `./linux-arm64 run` launches it with the data directory set. Extra arguments
+  go to the game.
+
+The SDK writes libraries to a shared output directory. Run one build at a time.
+The game-dependent compile, final link, first-launch shader packs and gameplay
+still need verification with a dump.

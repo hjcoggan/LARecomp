@@ -14,12 +14,6 @@
 #include <format>
 #include <string_view>
 
-#if defined(_WIN32)
-#include <intrin.h>
-#elif !defined(__APPLE__) || !defined(__aarch64__)
-#include <x86intrin.h>
-#endif
-
 #include "settings/larecomp_settings.h"
 #include <rex/xenos/texture.h>
 #include <rex/logging/log_category.h>
@@ -700,7 +694,7 @@ void Scene::Initialize(UploadRing& upload, Pipelines& pipelines, Samplers& sampl
   base_shared_.inv_resolution_scale[1] = 1.0f;
   // The vector bank swap against the scalar one, once.
   VerifySwapBankToHost();
-  cycles::Measure();  // the base of the first window's TSC rate
+  cycles::Measure();  // the base of the first window's counter rate
   ab::Initialize();
   profile_ = larecomp::settings::mcla_gpu_scene_profile.Get();
   census_scale_ = larecomp::settings::mcla_gpu_census_scale.Get();
@@ -737,23 +731,13 @@ void Scene::ApplyRenderCpu() {
 
 void Scene::LapStart() {
   if (profile_) {
-    lap_ =
-#if defined(__APPLE__) && defined(__aarch64__)
-        cycles::Now();
-#else
-        __rdtsc();
-#endif
+    lap_ = cycles::Now();
   }
 }
 
 void Scene::Lap(Stage stage) {
   if (profile_) {
-    const uint64_t now =
-#if defined(__APPLE__) && defined(__aarch64__)
-        cycles::Now();
-#else
-        __rdtsc();
-#endif
+    const uint64_t now = cycles::Now();
     stage_cycles_[size_t(stage)] += now - lap_;
     lap_ = now;
   }
@@ -1581,7 +1565,7 @@ void Scene::NotePictureDraw(const DrawView& view, const PreparedDraw& draw) {
 void Scene::OnDraw(const uint8_t* payload, plume::RenderCommandList* list, bool held_radar) {
   const cpu_timing::Scope cpu_scope(cpu_timing::Section::kDraw);
   // The prepare statistic sums the time of every draw: one draw in seven is timed and counted seven times (render_cpu.h), not
-  // every draw (two TSC reads, 7 ns each, on ~3800 draws a frame).
+  // every draw (two counter reads on ~3800 draws a frame).
   const bool timed = draw_sampler_.Take();
   const uint64_t c0 = timed ? cycles::Now() : 0;
   LapStart();
@@ -5713,7 +5697,7 @@ void Scene::Finish() {
 }
 
 void Scene::Report(const char* why) {
-  // The TSC rate over this window, for every per-draw time below (cycles.h),
+  // The counter rate over this window, for every per-draw time below (cycles.h),
   // and the render thread's time split (thread_load.h; Report runs on it).
   cycles::Measure();
   const ThreadLoad::Sample load = CurrentThreadLoad().Take();
