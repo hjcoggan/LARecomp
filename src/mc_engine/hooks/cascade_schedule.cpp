@@ -149,7 +149,10 @@ void Patch_CascadeFrame(PPCRegister& r21, PPCRegister& r27) {
   auto* base = larecomp::guest::Membase();
   const uint32_t manager = daylight && base ? ReadGuestU32(base, kShadowManager) : 0;
   const std::string detail = daylight ? side_views::SettingText(SideView::kShadow) : "";
-  const uint32_t detail_id = detail == "ultra" ? 3 : detail == "high" ? 2 : detail == "auto" ? 1 : 0;
+  // Include "game" (640-texel shadow tiles) so mobile/low configs reuse far cascades too;
+  // cascade_fit::BeginFrame keeps enhanced fitting gated on texels > 640.
+  const uint32_t detail_id =
+      detail == "ultra" ? 4 : detail == "high" ? 3 : detail == "auto" ? 2 : detail == "game" ? 1 : 0;
 
   if (manager != state.manager || state.renderer != r27.u32 || state.detail != detail_id) {
     state.history = {};
