@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <format>
 #include <string>
 
@@ -133,6 +134,17 @@ SideScales FollowOutput(const SideScales& side, Scale output) {
 }
 
 uint32_t HostSamples(SideView view, Scale scale, uint32_t guest_samples) {
+#if defined(__aarch64__) && defined(__linux__)
+  // Opt-in mobile TBDR saving: drop 2x/4x MSAA on side views (sun shadows, car/road
+  // reflections, UI map, foliage impostors) to 1x to cut GMEM footprint and resolve cost.
+  static const bool force_1x = [] {
+    const char* value = std::getenv("LARECOMP_SIDE_VIEW_1X");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  if (force_1x) {
+    return 1u;
+  }
+#endif
   const SideViewRule& rule = Rule(view);
   return rule.host_samples ? std::max(1u, rule.host_samples(scale, guest_samples)) : guest_samples;
 }
