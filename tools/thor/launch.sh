@@ -22,18 +22,24 @@ export SDL_GAMECONTROLLERCONFIG="0300b605202000000130000001000000,AYN Odin2 Game
 ${SDL_GAMECONTROLLERCONFIG:-}"
 fi
 export LD_LIBRARY_PATH="$PWD:/run/opengl-driver/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# SDL loads these by soname on NixOS.
+# SDL and ThinLTO (lld) builds load these by soname on NixOS.
 for name in wayland libdecor libxkbcommon vulkan-loader alsa-lib libpulseaudio pipewire systemd dbus libdrm libxcb libx11 curl; do
     for dir in /nix/store/*-"$name"-[0-9]*/lib; do
         [[ -d $dir ]] || continue
         LD_LIBRARY_PATH+=":$dir"
     done
 done
+for dir in /nix/store/*-gcc-[0-9]*-lib/lib /nix/store/*-gcc-[0-9]*-libgcc/lib; do
+    [[ -d $dir ]] || continue
+    LD_LIBRARY_PATH+=":$dir"
+done
 # SM8250 and SM8550: keep the prime core available to the system. The
 # efficiency cluster can take audio, I/O and other background workers.
 mobile=()
 if [[ ${LARECOMP_MOBILE:-1} == 1 ]]; then
     export LARECOMP_MOBILE_WAITS="${LARECOMP_MOBILE_WAITS:-1}"
+    export LARECOMP_SIDE_VIEW_1X="${LARECOMP_SIDE_VIEW_1X:-1}"
+    export LARECOMP_KEEP_SUN_ATLAS="${LARECOMP_KEEP_SUN_ATLAS:-1}"
     # Default keeps the prime core (7) free for the system; LARECOMP_CPUS=3-7
     # puts the render thread on the big/perf clusters instead.
     taskset -pc "${LARECOMP_CPUS:-0-6}" "$$" >/dev/null
@@ -53,6 +59,8 @@ if [[ ${LARECOMP_MOBILE:-1} == 1 ]]; then
     mobile=(
         --larecomp.fps_limit=$mobile_fps
         --larecomp.mcla_gpu_resolution_scale="${LARECOMP_SCALE:-$mobile_scale}"
+        --larecomp.lod_city_scale="${LARECOMP_LOD_CITY:-1.0}"
+        --larecomp.lod_traffic_scale="${LARECOMP_LOD_TRAFFIC:-1.0}"
         --larecomp.mcla_gpu_msaa=off
         --larecomp.mcla_gpu_shadow_resolution=game
         --larecomp.mcla_gpu_shadow_filter=game

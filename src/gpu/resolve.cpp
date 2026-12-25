@@ -1034,6 +1034,22 @@ ResolveCache::Product* ResolveCache::Activate(const TextureKey& key, plume::Rend
     const bool watched = watch::Active();
     for (Product* other : scratch_hits_) {
       if (other->active) {
+        // The real game reuses the guest memory tail of the 1280x1280 sun shadow atlas
+        // (0x06e65000..0x074a5000) for its post-process color targets (bloom, luminance,
+        // mip chain) after the shadow collector finishes. On the host they are separate
+        // VkImages and ResolveCache::Find matches exact keys, so keeping sun_atlas active
+        // across non-depth overlaps at other base pages preserves cascades 3 & 4 for
+        // cascade_schedule reuse (opt-in LARECOMP_KEEP_SUN_ATLAS=1).
+        static const bool keep_sun_atlas = [] {
+          const char* v = std::getenv("LARECOMP_KEEP_SUN_ATLAS");
+          return v && v[0] == '1' && v[1] == '\0';
+        }();
+        const bool is_depth_key = key.format == uint32_t(xe::TextureFormat::k_24_8) ||
+                                  key.format == uint32_t(xe::TextureFormat::k_24_8_FLOAT);
+        if (keep_sun_atlas && other->sun_atlas && key.base_page != other->key.base_page &&
+            !is_depth_key) {
+          continue;
+        }
         ++stats_.deactivated_by_overlap;
         if (watched && (watch::TouchesKey(other->key) || watch::TouchesKey(key))) {
           watch::Log(std::format("product {} deactivated: its memory overlaps {}, activated now",
