@@ -1,0 +1,441 @@
+--- plume_vulkan.cpp
++++ plume_vulkan.cpp
+@@ -15,6 +15,7 @@
+ #include <climits>
+ #include <mutex>
+ #include "compact_sets.h"
++#include "plume_tbdr.h"
+ #include <unordered_map>
+ 
+ #if PLUME_SDL_VULKAN_ENABLED
+@@ -2905,9 +2906,38 @@
+             fprintf(stderr, "vkCreateFramebuffer failed with error code 0x%X.\n", res);
+             return;
+         }
++
++        mcla::gpu::plume_tbdr::FbMeta meta;
++        meta.color_count = desc.colorAttachmentsCount;
++        meta.safe_for_clear = desc.colorAttachmentsCount <= 8;
++        if (meta.safe_for_clear) {
++            for (uint32_t i = 0; i < desc.colorAttachmentsCount; i++) {
++                meta.color_formats[i] = attachments[i].format;
++                meta.color_samples[i] = attachments[i].samples;
++                if (desc.colorAttachmentViews && desc.colorAttachmentViews[i]) {
++                    const VulkanTextureView *v = static_cast<const VulkanTextureView *>(desc.colorAttachmentViews[i]);
++                    if (v->desc.mipSlice != 0 || v->desc.arrayIndex != 0 || (v->desc.arraySize != UINT32_MAX && v->desc.arraySize > 1)) {
++                        meta.safe_for_clear = false;
++                    }
++                }
++            }
++            if (depthAttachment != nullptr) {
++                const auto &da = attachments[desc.colorAttachmentsCount];
++                meta.depth_format = da.format;
++                meta.depth_samples = da.samples;
++                if (desc.depthAttachmentView != nullptr) {
++                    const VulkanTextureView *v = static_cast<const VulkanTextureView *>(desc.depthAttachmentView);
++                    if (v->desc.mipSlice != 0 || v->desc.arrayIndex != 0 || (v->desc.arraySize != UINT32_MAX && v->desc.arraySize > 1)) {
++                        meta.safe_for_clear = false;
++                    }
++                }
++            }
++        }
++        mcla::gpu::plume_tbdr::SetFbMeta(this, meta);
+     }
+ 
+     VulkanFramebuffer::~VulkanFramebuffer() {
++        mcla::gpu::plume_tbdr::EraseFbMeta(this);
+         if (vk != VK_NULL_HANDLE) {
+             vkDestroyFramebuffer(device->vk, vk, nullptr);
+         }
+@@ -3055,7 +3085,101 @@
+         }
+     }
+ 
++    static bool tbdrIsFullAttachmentClear(const VulkanFramebuffer *fb, const VulkanTexture *tex, const RenderRect *clearRects, uint32_t clearRectsCount) {
++        if (!fb || !tex || tex->desc.mipLevels != 1 || tex->desc.arraySize != 1) {
++            return false;
++        }
++        if (fb->width != tex->desc.width || fb->height != tex->desc.height) {
++            return false;
++        }
++        if (clearRectsCount == 0) {
++            return true;
++        }
++        if (clearRectsCount == 1 && clearRects != nullptr) {
++            return clearRects[0].left <= 0 && clearRects[0].top <= 0 &&
++                   clearRects[0].right >= int32_t(fb->width) &&
++                   clearRects[0].bottom >= int32_t(fb->height);
++        }
++        return false;
++    }
++
++    static void tbdrFlushPendingForTexture(VulkanCommandList *cmd, const VulkanTexture *tex) {
++        if (!tex || !mcla::gpu::plume_tbdr::ClearsEnabled()) {
++            return;
++        }
++        auto &state = mcla::gpu::plume_tbdr::GetListState(cmd);
++        if (state.pending.empty()) {
++            return;
++        }
++        mcla::gpu::plume_tbdr::PendingClear pc;
++        if (!state.Take(tex, &pc)) {
++            return;
++        }
++        const VulkanFramebuffer *fb = static_cast<const VulkanFramebuffer *>(pc.fb);
++        if (!fb || fb->vk == VK_NULL_HANDLE) {
++            return;
++        }
++        mcla::gpu::plume_tbdr::FbMeta meta;
++        if (!mcla::gpu::plume_tbdr::GetFbMeta(fb, &meta) || !meta.safe_for_clear) {
++            return;
++        }
++        uint16_t mask = 0;
++        VkClearValue clearValues[9] = {};
++        for (uint32_t i = 0; i < meta.color_count; i++) {
++            if (pc.has_color && fb->colorAttachments[i] == tex) {
++                mask |= uint16_t(1u << i);
++                clearValues[i].color = pc.color;
++            }
++        }
++        if (fb->depthAttachment == tex && !fb->depthAttachmentReadOnly) {
++            if (pc.has_depth) mask |= uint16_t(1u << 8);
++            if (pc.has_stencil) mask |= uint16_t(1u << 9);
++            clearValues[meta.color_count].depthStencil.depth = pc.depth;
++            clearValues[meta.color_count].depthStencil.stencil = pc.stencil;
++        }
++        if (mask == 0) {
++            return;
++        }
++        mcla::gpu::plume_tbdr::RenderPassKey key;
++        key.device = fb->device->vk;
++        key.color_count = meta.color_count;
++        key.color_formats = meta.color_formats;
++        key.color_samples = meta.color_samples;
++        key.depth_format = meta.depth_format;
++        key.depth_samples = meta.depth_samples;
++        key.depth_read_only = fb->depthAttachmentReadOnly ? 1 : 0;
++        key.prefer_none_read_only = fb->device->loadStoreOpNoneSupported ? 1 : 0;
++        key.clear_mask = mask;
++        VkRenderPass rp = mcla::gpu::plume_tbdr::GetOrCreateClearRenderPass(key);
++        if (rp == VK_NULL_HANDLE) {
++            return;
++        }
++        VkRenderPassBeginInfo beginInfo = {};
++        beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
++        beginInfo.renderPass = rp;
++        beginInfo.framebuffer = fb->vk;
++        beginInfo.renderArea.extent.width = fb->width;
++        beginInfo.renderArea.extent.height = fb->height;
++        beginInfo.clearValueCount = meta.color_count + (meta.depth_format != VK_FORMAT_UNDEFINED ? 1u : 0u);
++        beginInfo.pClearValues = clearValues;
++        vkCmdBeginRenderPass(cmd->vk, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
++        vkCmdEndRenderPass(cmd->vk);
++        ++state.stats.standalone_flushed;
++    }
++
++    static void tbdrFlushAllPending(VulkanCommandList *cmd) {
++        if (!mcla::gpu::plume_tbdr::ClearsEnabled()) {
++            return;
++        }
++        auto &state = mcla::gpu::plume_tbdr::GetListState(cmd);
++        while (!state.pending.empty()) {
++            const VulkanTexture *tex = static_cast<const VulkanTexture *>(state.pending.back().tex);
++            tbdrFlushPendingForTexture(cmd, tex);
++        }
++    }
++
+     VulkanCommandList::~VulkanCommandList() {
++        mcla::gpu::plume_tbdr::DestroyListState(this);
+         if (vk != VK_NULL_HANDLE) {
+             vkFreeCommandBuffers(queue->device->vk, commandPool, 1, &vk);
+         }
+@@ -3066,6 +3190,7 @@
+     }
+ 
+     void VulkanCommandList::begin() {
++        mcla::gpu::plume_tbdr::GetListState(this).pending.clear();
+         vkResetCommandBuffer(vk, 0);
+ 
+         VkCommandBufferBeginInfo beginInfo = {};
+@@ -3081,6 +3206,7 @@
+ 
+     void VulkanCommandList::end() {
+         endActiveRenderPass();
++        tbdrFlushAllPending(this);
+ 
+         VkResult res = vkEndCommandBuffer(vk);
+         if (res != VK_SUCCESS) {
+@@ -3104,11 +3230,25 @@
+ 
+         endActiveRenderPass();
+ 
++        if (textureBarriersCount > 0 && mcla::gpu::plume_tbdr::ClearsEnabled()) {
++            auto &tbdrState = mcla::gpu::plume_tbdr::GetListState(this);
++            if (!tbdrState.pending.empty()) {
++                for (uint32_t i = 0; i < textureBarriersCount; i++) {
++                    VulkanTexture *interfaceTexture = static_cast<VulkanTexture *>(textureBarriers[i].texture);
++                    tbdrFlushPendingForTexture(this, interfaceTexture);
++                }
++            }
++        }
++
++        const bool tbdrBarriers = mcla::gpu::plume_tbdr::BarriersEnabled();
+         const bool geometryEnabled = queue->device->capabilities.geometryShader;
+         const bool rtEnabled = queue->device->capabilities.raytracing;
+         const bool accelerationStructureEnabled = rtEnabled || queue->device->capabilities.rayQuery;
+-        VkPipelineStageFlags srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+-        VkPipelineStageFlags dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | toStageFlags(stages, geometryEnabled, accelerationStructureEnabled, rtEnabled);
++        VkPipelineStageFlags srcStageMask = tbdrBarriers ? 0 : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
++        VkPipelineStageFlags dstStageMask = tbdrBarriers ? 0 : (VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | toStageFlags(stages, geometryEnabled, accelerationStructureEnabled, rtEnabled));
++        const VkPipelineStageFlags reqDstStages = toStageFlags(stages, geometryEnabled, accelerationStructureEnabled, rtEnabled);
++        const bool dstGraphics = (stages & RenderBarrierStage::GRAPHICS) != 0;
++        const bool dstCompute = (stages & RenderBarrierStage::COMPUTE) != 0;
+         thread_local std::vector<VkBufferMemoryBarrier> bufferMemoryBarriers;
+         thread_local std::vector<VkImageMemoryBarrier> imageMemoryBarriers;
+         bufferMemoryBarriers.clear();
+@@ -3128,6 +3268,9 @@
+             bufferMemoryBarrier.size = interfaceBuffer->desc.size;
+             bufferMemoryBarriers.emplace_back(bufferMemoryBarrier);
+             srcStageMask |= toStageFlags(interfaceBuffer->barrierStages, geometryEnabled, accelerationStructureEnabled, rtEnabled);
++            if (tbdrBarriers) {
++                dstStageMask |= reqDstStages;
++            }
+ 
+             // The builds write these buffers from the build stage, whatever stages the buffer was last barriered for.
+             if (accelerationStructureEnabled && (interfaceBuffer->desc.flags & (RenderBufferFlag::ACCELERATION_STRUCTURE | RenderBufferFlag::ACCELERATION_STRUCTURE_SCRATCH))) {
+@@ -3140,20 +3283,39 @@
+         for (uint32_t i = 0; i < textureBarriersCount; i++) {
+             const RenderTextureBarrier &textureBarrier = textureBarriers[i];
+             VulkanTexture *interfaceTexture = static_cast<VulkanTexture *>(textureBarrier.texture);
++            const VkImageLayout oldLayout = toImageLayout(interfaceTexture->textureLayout);
++            const VkImageLayout newLayout = toImageLayout(textureBarrier.layout);
+             VkImageMemoryBarrier imageMemoryBarrier = {};
+             imageMemoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+             imageMemoryBarrier.image = interfaceTexture->vk;
+-            imageMemoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
+-            imageMemoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
+             imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+             imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-            imageMemoryBarrier.oldLayout = toImageLayout(interfaceTexture->textureLayout);
+-            imageMemoryBarrier.newLayout = toImageLayout(textureBarrier.layout);
++            imageMemoryBarrier.oldLayout = oldLayout;
++            imageMemoryBarrier.newLayout = newLayout;
+             imageMemoryBarrier.subresourceRange.levelCount = interfaceTexture->desc.mipLevels;
+             imageMemoryBarrier.subresourceRange.layerCount = interfaceTexture->desc.arraySize;
+             imageMemoryBarrier.subresourceRange.aspectMask = toAspectFlags(interfaceTexture->desc.format, interfaceTexture->desc.flags);
++            if (tbdrBarriers) {
++                const VkPipelineStageFlags prevStages = toStageFlags(interfaceTexture->barrierStages, geometryEnabled, accelerationStructureEnabled, rtEnabled);
++                const bool srcGraphics = (interfaceTexture->barrierStages & RenderBarrierStage::GRAPHICS) != 0;
++                const bool srcCompute = (interfaceTexture->barrierStages & RenderBarrierStage::COMPUTE) != 0;
++                const auto srcInfo = mcla::gpu::plume_tbdr::LayoutStageAccess(uint32_t(interfaceTexture->textureLayout), prevStages, true, srcGraphics, srcCompute);
++                const auto dstInfo = mcla::gpu::plume_tbdr::LayoutStageAccess(uint32_t(textureBarrier.layout), reqDstStages, false, dstGraphics, dstCompute);
++                if (oldLayout == newLayout && srcInfo.access == 0) {
++                    interfaceTexture->barrierStages = stages;
++                    ++mcla::gpu::plume_tbdr::GetListState(this).stats.barriers_skipped;
++                    continue;
++                }
++                imageMemoryBarrier.srcAccessMask = srcInfo.access;
++                imageMemoryBarrier.dstAccessMask = dstInfo.access;
++                srcStageMask |= srcInfo.stage;
++                dstStageMask |= dstInfo.stage;
++            } else {
++                imageMemoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
++                imageMemoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
++                srcStageMask |= toStageFlags(interfaceTexture->barrierStages, geometryEnabled, accelerationStructureEnabled, rtEnabled);
++            }
+             imageMemoryBarriers.emplace_back(imageMemoryBarrier);
+-            srcStageMask |= toStageFlags(interfaceTexture->barrierStages, geometryEnabled, accelerationStructureEnabled, rtEnabled);
+             interfaceTexture->textureLayout = textureBarrier.layout;
+             interfaceTexture->barrierStages = stages;
+         }
+@@ -3161,6 +3323,8 @@
+         if (bufferMemoryBarriers.empty() && imageMemoryBarriers.empty()) {
+             return;
+         }
++        if (srcStageMask == 0) srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
++        if (dstStageMask == 0) dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+ 
+         vkCmdPipelineBarrier(vk, srcStageMask, dstStageMask, 0, 0, nullptr, uint32_t(bufferMemoryBarriers.size()), bufferMemoryBarriers.data(), uint32_t(imageMemoryBarriers.size()), imageMemoryBarriers.data());
+     }
+@@ -3318,6 +3482,20 @@
+             // Input slots aren't actually used by Vulkan as the stride is baked into the pipeline, but we validate it for the sake of consistency with D3D12.
+             assert(inputSlots != nullptr);
+ 
++            if (viewCount <= 16) {
++                VkBuffer buffers[16];
++                VkDeviceSize offsets[16];
++                for (uint32_t i = 0; i < viewCount; i++) {
++                    const VulkanBuffer *interfaceBuffer = static_cast<const VulkanBuffer *>(views[i].buffer.ref);
++                    if ((interfaceBuffer == nullptr) && !queue->device->nullDescriptorSupported) {
++                        interfaceBuffer = static_cast<const VulkanBuffer *>(queue->device->nullBuffer.get());
++                    }
++                    buffers[i] = (interfaceBuffer != nullptr) ? interfaceBuffer->vk : VK_NULL_HANDLE;
++                    offsets[i] = views[i].buffer.offset;
++                }
++                vkCmdBindVertexBuffers(vk, startSlot, viewCount, buffers, offsets);
++                return;
++            }
+             thread_local std::vector<VkBuffer> bufferVector;
+             thread_local std::vector<VkDeviceSize> offsetVector;
+             bufferVector.clear();
+@@ -3432,6 +3610,24 @@
+         assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
+         assert((clearRectsCount == 0) || (clearRects != nullptr));
+ 
++        if (activeRenderPass == VK_NULL_HANDLE && mcla::gpu::plume_tbdr::ClearsEnabled()) {
++            const VulkanTexture *tex = targetFramebuffer->colorAttachments[attachmentIndex];
++            if (tbdrIsFullAttachmentClear(targetFramebuffer, tex, clearRects, clearRectsCount)) {
++                auto &state = mcla::gpu::plume_tbdr::GetListState(this);
++                auto &pc = state.GetOrAdd(tex);
++                pc.fb = targetFramebuffer;
++                pc.width = targetFramebuffer->width;
++                pc.height = targetFramebuffer->height;
++                pc.has_color = true;
++                pc.color.float32[0] = colorValue.r;
++                pc.color.float32[1] = colorValue.g;
++                pc.color.float32[2] = colorValue.b;
++                pc.color.float32[3] = colorValue.a;
++                ++state.stats.deferred;
++                return;
++            }
++        }
++
+         checkActiveRenderPass();
+ 
+         thread_local std::vector<VkClearRect> rectVector;
+@@ -3452,6 +3648,29 @@
+         assert(targetFramebuffer != nullptr);
+         assert((clearRectsCount == 0) || (clearRects != nullptr));
+ 
++        if (activeRenderPass == VK_NULL_HANDLE && mcla::gpu::plume_tbdr::ClearsEnabled() &&
++            (clearDepth || clearStencil) && targetFramebuffer->depthAttachment != nullptr &&
++            !targetFramebuffer->depthAttachmentReadOnly) {
++            const VulkanTexture *tex = targetFramebuffer->depthAttachment;
++            if (tbdrIsFullAttachmentClear(targetFramebuffer, tex, clearRects, clearRectsCount)) {
++                auto &state = mcla::gpu::plume_tbdr::GetListState(this);
++                auto &pc = state.GetOrAdd(tex);
++                pc.fb = targetFramebuffer;
++                pc.width = targetFramebuffer->width;
++                pc.height = targetFramebuffer->height;
++                if (clearDepth) {
++                    pc.has_depth = true;
++                    pc.depth = depthValue;
++                }
++                if (clearStencil) {
++                    pc.has_stencil = true;
++                    pc.stencil = stencilValue;
++                }
++                ++state.stats.deferred;
++                return;
++            }
++        }
++
+         checkActiveRenderPass();
+ 
+         thread_local std::vector<VkClearRect> rectVector;
+@@ -3494,6 +3713,8 @@
+ 
+         const VulkanTexture *dstTexture = static_cast<const VulkanTexture *>(dstLocation.texture);
+         const VulkanTexture *srcTexture = static_cast<const VulkanTexture *>(srcLocation.texture);
++        if (srcTexture != nullptr) tbdrFlushPendingForTexture(this, srcTexture);
++        if (dstTexture != nullptr) tbdrFlushPendingForTexture(this, dstTexture);
+         const VulkanBuffer *dstBuffer = static_cast<const VulkanBuffer *>(dstLocation.buffer);
+         const VulkanBuffer *srcBuffer = static_cast<const VulkanBuffer *>(srcLocation.buffer);
+         if ((dstLocation.type == RenderTextureCopyType::SUBRESOURCE) && (srcLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT)) {
+@@ -3628,6 +3849,8 @@
+ 
+         const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
+         const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
++        tbdrFlushPendingForTexture(this, src);
++        tbdrFlushPendingForTexture(this, dst);
+         VkImageLayout srcLayout = toImageLayout(src->textureLayout);
+         VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
+         VkImageCopy imageCopy = {};
+@@ -3665,8 +3888,11 @@
+         thread_local std::vector<VkImageResolve> imageResolves;
+         imageResolves.clear();
+ 
++        endActiveRenderPass();
+         const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
+         const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
++        tbdrFlushPendingForTexture(this, src);
++        tbdrFlushPendingForTexture(this, dst);
+         VkImageLayout srcLayout = toImageLayout(src->textureLayout);
+         VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
+         VkImageResolve imageResolve = {};
+@@ -3906,6 +4132,67 @@
+         assert(targetFramebuffer != nullptr);
+         
+         if (activeRenderPass == VK_NULL_HANDLE) {
++            if (mcla::gpu::plume_tbdr::ClearsEnabled()) {
++                auto &state = mcla::gpu::plume_tbdr::GetListState(this);
++                if (!state.pending.empty()) {
++                    mcla::gpu::plume_tbdr::FbMeta meta;
++                    if (mcla::gpu::plume_tbdr::GetFbMeta(targetFramebuffer, &meta) && meta.safe_for_clear) {
++                        uint16_t mask = 0;
++                        VkClearValue clearValues[9] = {};
++                        for (uint32_t i = 0; i < meta.color_count; i++) {
++                            const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
++                            mcla::gpu::plume_tbdr::PendingClear pc;
++                            if (tex && tex->desc.mipLevels == 1 && tex->desc.arraySize == 1 &&
++                                targetFramebuffer->width == tex->desc.width && targetFramebuffer->height == tex->desc.height &&
++                                state.Find(tex) && state.Find(tex)->has_color) {
++                                state.Take(tex, &pc);
++                                mask |= uint16_t(1u << i);
++                                clearValues[i].color = pc.color;
++                            }
++                        }
++                        if (targetFramebuffer->depthAttachment && !targetFramebuffer->depthAttachmentReadOnly) {
++                            const VulkanTexture *tex = targetFramebuffer->depthAttachment;
++                            if (tex->desc.mipLevels == 1 && tex->desc.arraySize == 1 &&
++                                targetFramebuffer->width == tex->desc.width && targetFramebuffer->height == tex->desc.height &&
++                                state.Find(tex)) {
++                                mcla::gpu::plume_tbdr::PendingClear pc;
++                                state.Take(tex, &pc);
++                                if (pc.has_depth) mask |= uint16_t(1u << 8);
++                                if (pc.has_stencil) mask |= uint16_t(1u << 9);
++                                clearValues[meta.color_count].depthStencil.depth = pc.depth;
++                                clearValues[meta.color_count].depthStencil.stencil = pc.stencil;
++                            }
++                        }
++                        if (mask != 0) {
++                            mcla::gpu::plume_tbdr::RenderPassKey key;
++                            key.device = targetFramebuffer->device->vk;
++                            key.color_count = meta.color_count;
++                            key.color_formats = meta.color_formats;
++                            key.color_samples = meta.color_samples;
++                            key.depth_format = meta.depth_format;
++                            key.depth_samples = meta.depth_samples;
++                            key.depth_read_only = targetFramebuffer->depthAttachmentReadOnly ? 1 : 0;
++                            key.prefer_none_read_only = targetFramebuffer->device->loadStoreOpNoneSupported ? 1 : 0;
++                            key.clear_mask = mask;
++                            VkRenderPass rp = mcla::gpu::plume_tbdr::GetOrCreateClearRenderPass(key);
++                            if (rp != VK_NULL_HANDLE) {
++                                VkRenderPassBeginInfo beginInfo = {};
++                                beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
++                                beginInfo.renderPass = rp;
++                                beginInfo.framebuffer = targetFramebuffer->vk;
++                                beginInfo.renderArea.extent.width = targetFramebuffer->width;
++                                beginInfo.renderArea.extent.height = targetFramebuffer->height;
++                                beginInfo.clearValueCount = meta.color_count + (meta.depth_format != VK_FORMAT_UNDEFINED ? 1u : 0u);
++                                beginInfo.pClearValues = clearValues;
++                                vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
++                                activeRenderPass = rp;
++                                ++state.stats.fused;
++                                return;
++                            }
++                        }
++                    }
++                }
++            }
+             VkRenderPassBeginInfo beginInfo = {};
+             beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+             beginInfo.renderPass = targetFramebuffer->renderPass;
+@@ -5245,6 +5532,7 @@
+         }
+ 
+         if (vk != VK_NULL_HANDLE) {
++            mcla::gpu::plume_tbdr::DestroyDeviceRenderPasses(vk);
+             vkDestroyDevice(vk, nullptr);
+             vk = VK_NULL_HANDLE;
+         }
