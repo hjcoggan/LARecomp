@@ -121,6 +121,8 @@ bool Patch_FenceSpinThrottle() {
     if (kCount) g_fence_hook_calls.fetch_add(1, std::memory_order_relaxed);
 #if defined(__x86_64__)
     _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
 #endif
     if (mcla::hooks::FencePollYieldDue(s_spin_count)) {
         const auto began = kCount ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

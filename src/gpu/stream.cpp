@@ -87,7 +87,7 @@ inline void CpuRelax() {
   _mm_pause();
 #elif defined(__aarch64__) && defined(__linux__)
   if (MobileWaits()) {
-    __builtin_arm_yield();
+    __asm__ __volatile__("yield" ::: "memory");
   } else {
     std::this_thread::yield();
   }

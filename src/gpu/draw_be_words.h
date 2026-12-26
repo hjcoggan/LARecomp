@@ -5,6 +5,8 @@
 
 #if (defined(_M_X64) || defined(__x86_64__)) && !defined(MCLA_DRAW_BE_FORCE_SCALAR)
 #include <emmintrin.h>
+#elif defined(__aarch64__) && !defined(MCLA_DRAW_BE_FORCE_SCALAR)
+#include <arm_neon.h>
 #endif
 
 namespace mcla::gpu {
@@ -18,6 +20,11 @@ inline void CopyDrawBeWords(uint32_t* out, const uint8_t* input, size_t count) {
     const __m128i bytes = _mm_or_si128(_mm_srli_epi16(v, 8), _mm_slli_epi16(v, 8));
     const __m128i words = _mm_or_si128(_mm_srli_epi32(bytes, 16), _mm_slli_epi32(bytes, 16));
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), words);
+  }
+#elif defined(__aarch64__) && !defined(MCLA_DRAW_BE_FORCE_SCALAR)
+  for (; count - i >= 4; i += 4) {
+    const uint8x16_t v = vld1q_u8(input + 4 * i);
+    vst1q_u8(reinterpret_cast<uint8_t*>(out + i), vrev32q_u8(v));
   }
 #endif
   for (; i < count; ++i) {

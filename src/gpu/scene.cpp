@@ -10,7 +10,6 @@
 #include <cassert>
 #include <bit>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <string_view>
@@ -699,13 +698,6 @@ void Scene::Initialize(UploadRing& upload, Pipelines& pipelines, Samplers& sampl
   ab::Initialize();
   profile_ = larecomp::settings::mcla_gpu_scene_profile.Get();
   census_scale_ = larecomp::settings::mcla_gpu_census_scale.Get();
-  const char* shadow_cull_env = std::getenv("LARECOMP_SHADOW_CULL");
-  shadow_cull_mode_ = shadow_cull::ParseMode(shadow_cull_env ? shadow_cull_env : "");
-  // The cull path is not wired yet; keep the gate count-only even if the env
-  // asks for culling, so this prototype never changes the picture.
-  if (shadow_cull_mode_ == shadow_cull::Mode::kCull) {
-    shadow_cull_mode_ = shadow_cull::Mode::kCountOnly;
-  }
   geometry_->SetProfile(profile_);
   render_cpu_mask_ = larecomp::settings::render_cpu_mask.Get();
   draw_timing_requested_ = larecomp::settings::mcla_gpu_draw_timing.Get();
@@ -1700,25 +1692,6 @@ void Scene::OnDraw(const uint8_t* payload, plume::RenderCommandList* list, bool 
       ++window_.no_effect[size_t(NoEffect::kCulled)];
     } else {
       ++window_.prepared;
-      if (shadow_cull_mode_ != shadow_cull::Mode::kOff && d.key.color_count == 0 &&
-          d.state.depth_bound && d.input_layout &&
-          side_views::Classify(DepthEdramKey(d.state), r.target_size_bits) == SideView::kShadow) {
-        shadow_cull::Aabb box;
-        const bool bounds_ok = geometry_->ShadowPositionBounds(
-            view, *d.input_layout, (d.vs->flags & ShaderStore::kComputedFetchIndex) != 0, &box);
-        const shadow_cull::Mat4 wvp = shadow_cull::BankWvp(banks.vs.data(), 8);
-        const bool matrix_ok = shadow_cull::Finite(wvp);
-        const bool outside =
-            bounds_ok && matrix_ok && shadow_cull::OutsideFrustum(wvp, box, 0.0f);
-        shadow_cull::Stats s;
-        shadow_cull::NoteDecision(s, shadow_cull_mode_, outside, bounds_ok, matrix_ok);
-        window_.shadow_cull_tested += s.tested;
-        window_.shadow_cull_outside += s.outside;
-        window_.shadow_cull_culled += s.culled;
-        window_.shadow_cull_kept += s.kept;
-        window_.shadow_cull_bail_bounds += s.bail_bounds;
-        window_.shadow_cull_bail_matrix += s.bail_matrix;
-      }
       // The rear view mirror's draws (mirror_draws.h) are told by their viewport for the census; with mcla_gpu_mirror_class they also stay out of
       // the per-draw consumers of the main view, which would take a second camera's draw for the main view's.
       // Between the guest's two markers of a redirected phase (mirror_view.h) every draw is the mirror's, whatever its viewport.
@@ -5483,12 +5456,6 @@ void Scene::Add(Stats& into, const Stats& from) const {
   into.pipelines_created += from.pipelines_created;
   into.pipelines_failed += from.pipelines_failed;
   into.pipeline_create_ns += from.pipeline_create_ns;
-  into.shadow_cull_tested += from.shadow_cull_tested;
-  into.shadow_cull_outside += from.shadow_cull_outside;
-  into.shadow_cull_culled += from.shadow_cull_culled;
-  into.shadow_cull_kept += from.shadow_cull_kept;
-  into.shadow_cull_bail_bounds += from.shadow_cull_bail_bounds;
-  into.shadow_cull_bail_matrix += from.shadow_cull_bail_matrix;
 }
 
 void Scene::CollectVisualSources(VisualSources& sources) const {
@@ -5842,13 +5809,6 @@ void Scene::Report(const char* why) {
       REXLOG_INFO("[shadow ledger] render cascade {} over {} frames: {} draws, prepare and record {:.3f} ms/frame",
                   i + 1, w.frames, w.shadow_draws[i], cycles::ToNs(w.shadow_prepare_cycles[i]) / frames / 1e6);
     }
-  }
-  if (w.shadow_cull_tested != 0 || shadow_cull_mode_ != shadow_cull::Mode::kOff) {
-    REXLOG_INFO("[gpu] scene ({}): shadow cull ({}): tested {} ({:.1f}/frame), outside {} ({:.1f}/frame), kept {}, bail bounds {}, matrix {}",
-                why, shadow_cull_mode_ == shadow_cull::Mode::kCountOnly ? "count-only" : "off",
-                w.shadow_cull_tested, double(w.shadow_cull_tested) / frames,
-                w.shadow_cull_outside, double(w.shadow_cull_outside) / frames,
-                w.shadow_cull_kept, w.shadow_cull_bail_bounds, w.shadow_cull_bail_matrix);
   }
   if (w.mirror_prepared != 0 || mirror_rect_.valid()) {
     // The rear view mirror's draws (mirror_draws.h), per frame of the window (every frame, not only the ones that drew it: a mirror that skips frames shows its

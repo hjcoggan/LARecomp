@@ -464,7 +464,10 @@ void ResolveCache::Deactivate(Product& p) {
     env_hold::g_ready_renderer.store(0, std::memory_order_release);
   }
   p.active = false;
-  if (p.sun_atlas) cascade_schedule::atlas_ready_scale.store(0, std::memory_order_release);
+  if (p.sun_atlas) {
+    cascade_schedule::atlas_ready_scale.store(0, std::memory_order_release);
+    p.sun_atlas = false;
+  }
   UnindexRanges(p);
   const auto it = active_by_image_.find(ImageKey(p.key));
   if (it != active_by_image_.end() && it->second == &p) {

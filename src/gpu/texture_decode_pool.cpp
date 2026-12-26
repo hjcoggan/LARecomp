@@ -48,6 +48,8 @@ namespace {
 inline void CpuRelax() {
 #if defined(_M_X64) || defined(__x86_64__)
   _mm_pause();
+#elif defined(__aarch64__)
+  __asm__ __volatile__("yield" ::: "memory");
 #else
   std::this_thread::yield();
 #endif
