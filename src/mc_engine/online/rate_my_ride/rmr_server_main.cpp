@@ -730,6 +730,7 @@ void HandleRmrHttp(const rmr::net::HttpRequest& req, rmr::net::HttpResponse& res
     rmr::Store::BanSets ban_sets;
     ban_sets.ride_bans = &snapshot->ride_bans();
     ban_sets.owner_bans = &snapshot->owner_bans();
+    ban_sets.generation = snapshot->generation();
     rmr_out = store.Handle(rreq, &line, peer, ban_sets, now_unix);
   } else {
     rmr_out.err = rmr::kInvalidArgs;

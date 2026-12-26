@@ -27,6 +27,7 @@
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <random>
@@ -131,17 +132,18 @@ class Store {
     const std::unordered_map<uint32_t, int64_t>* ride_bans = nullptr;
     const std::unordered_map<uint64_t, int64_t>* owner_bans = nullptr;
     uint64_t* lookup_probe = nullptr;  // optional test seam
+    uint64_t generation = 0;           // monotonic BanSnapshot generation (0 = unversioned)
   };
 
   Response Handle(const Request& req, std::string* log_line = nullptr,
                   const std::string& address = "",
-                  BanSets bans = {nullptr, nullptr, nullptr}, int64_t now_unix = 0);
+                  BanSets bans = {nullptr, nullptr, nullptr, 0}, int64_t now_unix = 0);
 
   // Decode, handle, encode: what both the server and the local client run.
   std::vector<uint8_t> HandleWire(const std::vector<uint8_t>& body,
                                   std::string* log_line = nullptr,
                                   const std::string& address = "",
-                                  BanSets bans = {nullptr, nullptr, nullptr}, int64_t now_unix = 0);
+                                  BanSets bans = {nullptr, nullptr, nullptr, 0}, int64_t now_unix = 0);
 
   // Server-side owner token pin: check a leaderboard/library write token
   // against the owner's pin, creating a legacy trust-on-first-use pin when
@@ -186,6 +188,7 @@ class Store {
     std::unordered_map<uint32_t, uint32_t> rank_of;  // record id -> 1-based rank
   };
   const RankedCache& RankedCached(uint32_t min_ratings, RankedCache& scratch);
+  int64_t ComputeNextBanExpiryLocked() const;
   // Every change to records_ or ratings_ calls this under mutex_.
   void Changed() { ++revision_; }
   void Recount(Record& r);
@@ -281,9 +284,12 @@ class Store {
   std::map<uint32_t, Ratings> ratings_;
   uint64_t revision_ = 0;
   uint64_t cache_revision_ = ~0ull;
+  uint64_t cache_ban_generation_ = 0;
   const void* cache_ride_bans_ = nullptr;
   const void* cache_owner_bans_ = nullptr;
+  bool cache_has_bans_ = false;
   int64_t cache_now_ = 0;
+  int64_t next_ban_expiry_ = std::numeric_limits<int64_t>::max();
   std::map<uint32_t, RankedCache> ranked_cache_;
   uint64_t summary_builds_ = 0;
   uint64_t rank_builds_ = 0;

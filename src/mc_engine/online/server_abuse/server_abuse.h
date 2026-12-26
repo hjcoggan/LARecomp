@@ -271,12 +271,14 @@ class BanSnapshot {
   bool IsMutedRide(uint32_t ride_id, int64_t now_unix) const;
   size_t ActiveCount(int64_t now_unix) const;
   size_t size() const { return entries_.size(); }
+  uint64_t generation() const { return generation_; }
   const std::vector<BanEntry>& entries() const { return entries_; }
   const std::unordered_map<uint32_t, int64_t>& ride_bans() const { return ride_bans_; }
   const std::unordered_map<uint64_t, int64_t>& owner_bans() const { return owner_bans_; }
 
  private:
   bool Active(const BanEntry& entry, int64_t now_unix) const;
+  uint64_t generation_ = 0;
   std::vector<BanEntry> entries_;
   std::unordered_map<uint32_t, int64_t> ride_bans_;
   std::unordered_map<uint64_t, int64_t> owner_bans_;
@@ -284,6 +286,14 @@ class BanSnapshot {
   std::unordered_map<std::string, int64_t> nick_bans_;
   std::unordered_map<uint32_t, int64_t> ip_bans_;
   std::array<std::unordered_map<uint32_t, int64_t>, 33> net_bans_;
+  uint64_t net_prefix_mask_ = 0;
+  std::unordered_map<uint32_t, int64_t> mute_ride_bans_;
+  std::unordered_map<uint64_t, int64_t> mute_owner_bans_;
+  std::unordered_map<std::string, int64_t> mute_key_bans_;
+  std::unordered_map<std::string, int64_t> mute_nick_bans_;
+  std::unordered_map<uint32_t, int64_t> mute_ip_bans_;
+  std::array<std::unordered_map<uint32_t, int64_t>, 33> mute_net_bans_;
+  uint64_t mute_net_prefix_mask_ = 0;
 };
 
 struct BanReadResult {
@@ -376,11 +386,24 @@ class RequestFileWriter {
  private:
   void QueueSync();
   void SyncLoop();
+  struct SpoolCache {
+    bool valid = false;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    int64_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
+    size_t lines = 0;
+    bool ends_with_nl = true;
+  };
   std::filesystem::path path_;
   size_t max_bytes_;
   size_t max_lines_;
   int64_t expected_uid_;
   std::mutex mutex_;
+  SpoolCache cache_;
   std::mutex sync_mutex_;
   std::condition_variable sync_cv_;
   std::thread sync_thread_;
@@ -434,11 +457,13 @@ class RateLimitedLog {
   struct Entry {
     int64_t last_ms = 0;
     uint64_t suppressed = 0;
+    std::list<const std::string*>::iterator order_it;
   };
   size_t max_keys_;
   int64_t interval_ms_;
   Clock clock_;
   mutable std::mutex mutex_;
+  std::list<const std::string*> order_;  // oldest emitted at front
   std::unordered_map<std::string, Entry> entries_;
   RateLimitedLogStats stats_;
 };
