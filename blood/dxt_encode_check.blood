@@ -1,0 +1,225 @@
+/// Pure specification and verification tests for the BC1/BC3 encoder rounding
+/// and lowest-index tie-breaking rules in `src/mc_engine/modloader/texture.cpp`.
+///
+/// Mirrors the exact `div3` / `div7` multiply-shift dividers from
+/// `blood/dxt_decode.blood` and verifies endpoint packing, palette interpolation,
+/// and branchless lowest-index tie-breaking. Zero capabilities; no FFI exports.
+namespace dxt_encode_check
+
+priv fn pack565(r: u32, g: u32, b: u32) -> u16 {
+    (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)).to_u16()
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn encode_div3(x: u32) -> u32 {
+    (x * 683) >> 11
+}
+
+priv fn encode_div7(x: u32) -> u32 {
+    (x * 2341) >> 14
+}
+
+priv fn scalar_alpha_index(value: u32, pal: [u8; 8]) -> u32 {
+    let best: u32 = 0
+    let best_err: u32 = 1 << 30
+    let p: u32 = 0
+    while p < 8 {
+        let err = abs_diff_u32(value, pal[p].to_u32())
+        if err < best_err {
+            best_err = err
+            best = p
+        }
+        p += 1
+    }
+    best
+}
+
+priv fn packed_alpha_index(value: u32, pal: [u8; 8]) -> u32 {
+    let best_key: u32 = (abs_diff_u32(value, pal[0].to_u32()) << 3) | 0
+    let p: u32 = 1
+    while p < 8 {
+        let key = (abs_diff_u32(value, pal[p].to_u32()) << 3) | p
+        if key < best_key { best_key = key }
+        p += 1
+    }
+    best_key & 7
+}
+
+priv fn select_u8_alpha_index(value: u32, pal: [u8; 8]) -> u32 {
+    let best_err = abs_diff_u32(value, pal[0].to_u32())
+    let best_idx: u32 = 0
+    let p: u32 = 1
+    while p < 8 {
+        let err = abs_diff_u32(value, pal[p].to_u32())
+        if err < best_err {
+            best_idx = p
+            best_err = err
+        }
+        p += 1
+    }
+    best_idx
+}
+
+priv fn scalar_colour_index(r: u32, g: u32, b: u32, pr: [u32; 4], pg: [u32; 4], pb: [u32; 4]) -> u32 {
+    let best: u32 = 0
+    let best_err: u32 = 1 << 30
+    let p: u32 = 0
+    while p < 4 {
+        let dr = abs_diff_u32(r, pr[p])
+        let dg = abs_diff_u32(g, pg[p])
+        let db = abs_diff_u32(b, pb[p])
+        let err = dr * dr + dg * dg + db * db
+        if err < best_err {
+            best_err = err
+            best = p
+        }
+        p += 1
+    }
+    best
+}
+
+priv fn packed_colour_index(r: u32, g: u32, b: u32, pr: [u32; 4], pg: [u32; 4], pb: [u32; 4]) -> u32 {
+    let best_key: u32 = 0xFFFFFFFF
+    let p: u32 = 0
+    while p < 4 {
+        let dr = abs_diff_u32(r, pr[p])
+        let dg = abs_diff_u32(g, pg[p])
+        let db = abs_diff_u32(b, pb[p])
+        let err = dr * dr + dg * dg + db * db
+        let key = (err << 2) | p
+        if key < best_key { best_key = key }
+        p += 1
+    }
+    best_key & 3
+}
+
+test "encode div3 and div7 match dxt_decode and integer division" {
+    let x: u32 = 0
+    while x <= 2047 {
+        assert encode_div3(x) == dxt_decode.div3(x)
+        assert encode_div3(x) == x / 3
+        x += 1
+    }
+    let y: u32 = 0
+    while y <= 5465 {
+        assert encode_div7(y) == dxt_decode.div7(y)
+        assert encode_div7(y) == y / 7
+        y += 1
+    }
+}
+
+test "BC1 endpoint pack565 and opaque palette match dxt_decode" {
+    let r: u32 = 0
+    while r <= 255 {
+        let c = pack565(r, r, r)
+        let (er, eg, eb) = dxt_decode.endpoint_rgb(c)
+        assert er == (((r >> 3) << 3) | (r >> 5))
+        assert eg == (((r >> 2) << 2) | (r >> 6))
+        assert eb == (((r >> 3) << 3) | (r >> 5))
+        r += 1
+    }
+
+    // Worst-case colour key fits comfortably in u32: ((3 * 255^2) << 2) | 3 = 780303.
+    let max_err: u32 = 3 * 255 * 255
+    assert max_err == 195075
+    assert ((max_err << 2) | 3) == 780303
+
+    // Equal endpoints produce four identical colours and select index zero.
+    let eq = dxt_decode.color_palette(0x7BEF, 0x7BEF, false)
+    assert eq[0] == eq[1] && eq[1] == eq[2] && eq[2] == eq[3]
+    let pr = [eq[0] & 0xFF, eq[1] & 0xFF, eq[2] & 0xFF, eq[3] & 0xFF]
+    let pg = [(eq[0] >> 8) & 0xFF, (eq[1] >> 8) & 0xFF, (eq[2] >> 8) & 0xFF, (eq[3] >> 8) & 0xFF]
+    let pb = [(eq[0] >> 16) & 0xFF, (eq[1] >> 16) & 0xFF, (eq[2] >> 16) & 0xFF, (eq[3] >> 16) & 0xFF]
+    assert scalar_colour_index(128, 128, 128, pr, pg, pb) == 0
+    assert packed_colour_index(128, 128, 128, pr, pg, pb) == 0
+
+    // Check every grey level against the scalar nearest-colour search.
+    let pal = dxt_decode.color_palette(0xFFFF, 0x0000, false)
+    let xr = [pal[0] & 0xFF, pal[1] & 0xFF, pal[2] & 0xFF, pal[3] & 0xFF]
+    let xg = [(pal[0] >> 8) & 0xFF, (pal[1] >> 8) & 0xFF, (pal[2] >> 8) & 0xFF, (pal[3] >> 8) & 0xFF]
+    let xb = [(pal[0] >> 16) & 0xFF, (pal[1] >> 16) & 0xFF, (pal[2] >> 16) & 0xFF, (pal[3] >> 16) & 0xFF]
+    assert xr[0] == 255 && xr[1] == 0 && xr[2] == 170 && xr[3] == 85
+    let v: u32 = 0
+    while v <= 255 {
+        assert packed_colour_index(v, v, v, xr, xg, xb) == scalar_colour_index(v, v, v, xr, xg, xb)
+        v += 1
+    }
+    // The nearest interpolated colour changes between 127 and 128.
+    assert packed_colour_index(127, 127, 127, xr, xg, xb) == 3
+    assert packed_colour_index(128, 128, 128, xr, xg, xb) == 2
+    // All four entries tie.
+    let tie_r = [100u32, 100, 100, 100]
+    let tie_g = [50u32, 50, 50, 50]
+    let tie_b = [200u32, 200, 200, 200]
+    assert packed_colour_index(100, 50, 200, tie_r, tie_g, tie_b) == 0
+    // Equal errors at nonzero indices must also select the first match.
+    let t12_r = [200u32, 100, 100, 0]
+    let z4 = [0u32, 0, 0, 0]
+    assert packed_colour_index(100, 0, 0, t12_r, z4, z4) == 1
+    assert scalar_colour_index(100, 0, 0, t12_r, z4, z4) == 1
+    let t23_r = [200u32, 0, 90, 110]
+    assert packed_colour_index(100, 0, 0, t23_r, z4, z4) == 2
+}
+
+test "BC3 alpha div7 palette and tie-breaking match across boundaries" {
+    // Check all (high, low) pairs where high > low match dxt_decode.alpha_palette,
+    // and check representative value tie-breaking including exact midpoints.
+    let high: u32 = 1
+    while high < 256 {
+        let low: u32 = 0
+        while low < high {
+            let dec = dxt_decode.alpha_palette(high.to_u8(), low.to_u8())
+            assert dec[0] == high.to_u8()
+            assert dec[1] == low.to_u8()
+            assert dec[2] == encode_div7(6 * high + low).to_u8()
+            assert dec[3] == encode_div7(5 * high + 2 * low).to_u8()
+            assert dec[4] == encode_div7(4 * high + 3 * low).to_u8()
+            assert dec[5] == encode_div7(3 * high + 4 * low).to_u8()
+            assert dec[6] == encode_div7(2 * high + 5 * low).to_u8()
+            assert dec[7] == encode_div7(high + 6 * low).to_u8()
+            low += 1
+        }
+        high += 1
+    }
+
+    // Constant blocks (a0 == a1): all 8 encoder palette entries equal high -> index 0.
+    for const_a in [0u8, 1, 127, 128, 254, 255] {
+        let pal: [u8; 8] = [const_a; 8]
+        assert scalar_alpha_index(const_a.to_u32(), pal) == 0
+        assert packed_alpha_index(const_a.to_u32(), pal) == 0
+        assert select_u8_alpha_index(const_a.to_u32(), pal) == 0
+    }
+
+    // Full 0..=255 sweep on high=255, low=0 and several tie-heavy spans.
+    let spans = [(255u8, 0u8), (14u8, 0u8), (200u8, 100u8), (128u8, 127u8), (130u8, 123u8)]
+    for s in 0..5 {
+        let (hi, lo) = spans[s]
+        let pal = dxt_decode.alpha_palette(hi, lo)
+        let v: u32 = 0
+        while v <= 255 {
+            let ref_i = scalar_alpha_index(v, pal)
+            assert packed_alpha_index(v, pal) == ref_i
+            assert select_u8_alpha_index(v, pal) == ref_i
+            v += 1
+        }
+    }
+}
+
+test "bounding-box inset preserves channel ordering and byte bounds" {
+    let low: u32 = 0
+    while low <= 255 {
+        let high: u32 = low
+        while high <= 255 {
+            let inset = (high - low) >> 4
+            let nl = low + inset
+            let nh = high - inset
+            assert nl <= nh
+            assert nh <= 255
+            high += 1
+        }
+        low += 1
+    }
+}
