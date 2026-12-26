@@ -2,6 +2,9 @@
 
 #include "buffer_heap.h"
 
+#include <bit>
+#include <cassert>
+
 #include <rex/logging/log_category.h>
 
 #include "device.h"
@@ -16,6 +19,176 @@ constexpr uint64_t AlignUp(uint64_t value, uint64_t alignment) {
 }
 
 }  // namespace
+
+void BufferHeap::BoundaryMap::Clear() {
+  slots.clear();
+  shift = 64;
+  count = 0;
+  tombstones = 0;
+}
+
+void BufferHeap::BoundaryMap::Rehash(size_t capacity) {
+  std::vector<Slot> old = std::move(slots);
+  slots.assign(capacity, Slot{kEmpty, kInvalidNode});
+  shift = uint32_t(64 - std::countr_zero(capacity));
+  tombstones = 0;
+  const size_t mask = capacity - 1;
+  for (const Slot& s : old) {
+    if (s.key == kEmpty || s.key == kTombstone) {
+      continue;
+    }
+    size_t i = Home(s.key);
+    while (slots[i].key != kEmpty) {
+      i = (i + 1) & mask;
+    }
+    slots[i] = s;
+  }
+}
+
+uint32_t BufferHeap::BoundaryMap::Find(uint64_t key) const {
+  if (slots.empty()) {
+    return kInvalidNode;
+  }
+  const size_t mask = slots.size() - 1;
+  for (size_t i = Home(key);; i = (i + 1) & mask) {
+    const Slot& s = slots[i];
+    if (s.key == key) {
+      return s.value;
+    }
+    if (s.key == kEmpty) {
+      return kInvalidNode;
+    }
+  }
+}
+
+void BufferHeap::BoundaryMap::Insert(uint64_t key, uint32_t value) {
+  if ((count + tombstones + 1) * 2 > slots.size()) {
+    size_t capacity = slots.empty() ? 64 : slots.size();
+    while ((count + 1) * 4 > capacity) {
+      capacity *= 2;
+    }
+    Rehash(capacity);
+  }
+  const size_t mask = slots.size() - 1;
+  size_t i = Home(key);
+  while (slots[i].key != kEmpty && slots[i].key != kTombstone) {
+    i = (i + 1) & mask;
+  }
+  if (slots[i].key == kTombstone) {
+    --tombstones;
+  }
+  slots[i] = Slot{key, value};
+  ++count;
+}
+
+void BufferHeap::BoundaryMap::SetExisting(uint64_t key, uint32_t value) {
+  assert(!slots.empty());
+  const size_t mask = slots.size() - 1;
+  for (size_t i = Home(key);; i = (i + 1) & mask) {
+    if (slots[i].key == key) {
+      slots[i].value = value;
+      return;
+    }
+    assert(slots[i].key != kEmpty);
+  }
+}
+
+void BufferHeap::BoundaryMap::Erase(uint64_t key) {
+  if (slots.empty()) {
+    return;
+  }
+  const size_t mask = slots.size() - 1;
+  for (size_t i = Home(key);; i = (i + 1) & mask) {
+    Slot& s = slots[i];
+    if (s.key == key) {
+      s = Slot{kTombstone, kInvalidNode};
+      --count;
+      ++tombstones;
+      return;
+    }
+    if (s.key == kEmpty) {
+      return;
+    }
+  }
+}
+
+uint32_t BufferHeap::AllocNode(uint32_t page, uint64_t offset, uint64_t length) {
+  uint32_t id;
+  if (!free_nodes_.empty()) {
+    id = free_nodes_.back();
+    free_nodes_.pop_back();
+  } else {
+    id = uint32_t(nodes_.size());
+    nodes_.emplace_back();
+  }
+  FreeNode& n = nodes_[id];
+  n.offset = offset;
+  n.length = length;
+  n.page = page;
+  n.prev = kInvalidNode;
+  n.next = kInvalidNode;
+  n.bucket = BucketForSize(length);
+  return id;
+}
+
+void BufferHeap::ReleaseNode(uint32_t id) {
+  free_nodes_.push_back(id);
+}
+
+void BufferHeap::LinkBucket(uint32_t id) {
+  FreeNode& n = nodes_[id];
+  const uint32_t b = BucketForSize(n.length);
+  n.bucket = b;
+  const uint32_t head = bucket_heads_[b];
+  n.prev = kInvalidNode;
+  n.next = head;
+  if (head != kInvalidNode) {
+    nodes_[head].prev = id;
+  }
+  bucket_heads_[b] = id;
+  non_empty_mask_ |= (1u << b);
+}
+
+void BufferHeap::UnlinkBucket(uint32_t id) {
+  FreeNode& n = nodes_[id];
+  const uint32_t b = n.bucket;
+  const uint32_t prev = n.prev;
+  const uint32_t next = n.next;
+  if (prev != kInvalidNode) {
+    nodes_[prev].next = next;
+  } else {
+    bucket_heads_[b] = next;
+    if (next == kInvalidNode) {
+      non_empty_mask_ &= ~(1u << b);
+    }
+  }
+  if (next != kInvalidNode) {
+    nodes_[next].prev = prev;
+  }
+  n.prev = kInvalidNode;
+  n.next = kInvalidNode;
+}
+
+uint32_t BufferHeap::FindFitNode(uint64_t length) const {
+  const uint32_t b = BucketForSize(length);
+  const bool exact_pow2 = (length & (length - 1)) == 0;
+  const uint32_t start_b = exact_pow2 ? b : (b < kNumBuckets - 1 ? b + 1 : kNumBuckets - 1);
+  // Every block in buckets >= start_b is guaranteed >= length (O(1) via ctz).
+  const uint32_t avail = non_empty_mask_ >> start_b;
+  if (avail != 0) {
+    const uint32_t picked = start_b + uint32_t(std::countr_zero(avail));
+    return bucket_heads_[picked];
+  }
+  // If no strictly larger bucket is available, inspect same bucket before growing a page.
+  if (!exact_pow2 && (non_empty_mask_ & (1u << b)) != 0) {
+    for (uint32_t id = bucket_heads_[b]; id != kInvalidNode; id = nodes_[id].next) {
+      if (nodes_[id].length >= length) {
+        return id;
+      }
+    }
+  }
+  return kInvalidNode;
+}
 
 BufferHeap::~BufferHeap() {
   Shutdown();
@@ -32,6 +205,12 @@ void BufferHeap::Initialize(Device& device, FrameRing& frames, plume::RenderBuff
 void BufferHeap::Shutdown() {
   pages_.clear();
   empty_slots_.clear();
+  nodes_.clear();
+  free_nodes_.clear();
+  bucket_heads_.fill(kInvalidNode);
+  non_empty_mask_ = 0;
+  free_by_start_.Clear();
+  free_by_end_.Clear();
   stats_ = Stats{};
   device_ = nullptr;
   frames_ = nullptr;
@@ -52,9 +231,6 @@ bool BufferHeap::AddPage(uint64_t size, bool dedicated, uint32_t* page_index) {
   page.buffer = std::move(buffer);
   page.size = size;
   page.dedicated = dedicated;
-  if (!dedicated) {
-    page.free.emplace(0, size);
-  }
   uint32_t index;
   if (!empty_slots_.empty()) {
     index = empty_slots_.back();
@@ -63,6 +239,12 @@ bool BufferHeap::AddPage(uint64_t size, bool dedicated, uint32_t* page_index) {
   } else {
     index = uint32_t(pages_.size());
     pages_.push_back(std::move(page));
+  }
+  if (!dedicated) {
+    const uint32_t node_id = AllocNode(index, 0, size);
+    LinkBucket(node_id);
+    free_by_start_.Insert(BoundaryMap::MakeKey(index, 0), node_id);
+    free_by_end_.Insert(BoundaryMap::MakeKey(index, size), node_id);
   }
   ++(dedicated ? stats_.dedicated : stats_.pages);
   stats_.reserved_bytes += size;
@@ -73,6 +255,9 @@ bool BufferHeap::AddPage(uint64_t size, bool dedicated, uint32_t* page_index) {
 BufferHeap::Allocation BufferHeap::Allocate(uint64_t size) {
   Allocation a;
   if (size == 0 || !device_) {
+    return a;
+  }
+  if (size > UINT64_MAX - (kAlignment - 1)) {
     return a;
   }
   const uint64_t length = AlignUp(size, kAlignment);
@@ -88,35 +273,38 @@ BufferHeap::Allocation BufferHeap::Allocate(uint64_t size) {
     stats_.used_bytes += length;
     return a;
   }
-  for (uint32_t pass = 0; pass < 2; ++pass) {
-    for (uint32_t index = 0; index < pages_.size(); ++index) {
-      Page& page = pages_[index];
-      if (!page.buffer || page.dedicated) {
-        continue;
-      }
-      for (auto it = page.free.begin(); it != page.free.end(); ++it) {
-        if (it->second < length) {
-          continue;
-        }
-        const uint64_t offset = it->first;
-        const uint64_t remaining = it->second - length;
-        page.free.erase(it);
-        if (remaining) {
-          page.free.emplace(offset + length, remaining);
-        }
-        a.buffer = page.buffer.get();
-        a.offset = offset;
-        a.size = size;
-        a.page = index;
-        stats_.used_bytes += length;
-        return a;
-      }
-    }
+  uint32_t node_id = FindFitNode(length);
+  if (node_id == kInvalidNode) {
     uint32_t added;
-    if (pass == 0 && !AddPage(kPageSize, /*dedicated=*/false, &added)) {
+    if (!AddPage(kPageSize, /*dedicated=*/false, &added)) {
+      return a;
+    }
+    node_id = FindFitNode(length);
+    if (node_id == kInvalidNode) {
       return a;
     }
   }
+  FreeNode& node = nodes_[node_id];
+  const uint32_t page_index = node.page;
+  const uint64_t offset = node.offset;
+  const uint64_t remaining = node.length - length;
+  UnlinkBucket(node_id);
+  free_by_start_.Erase(BoundaryMap::MakeKey(page_index, offset));
+  if (remaining > 0) {
+    node.offset = offset + length;
+    node.length = remaining;
+    LinkBucket(node_id);
+    free_by_start_.Insert(BoundaryMap::MakeKey(page_index, node.offset), node_id);
+    // free_by_end_ for (page_index, offset + length + remaining) remains valid.
+  } else {
+    free_by_end_.Erase(BoundaryMap::MakeKey(page_index, offset + length));
+    ReleaseNode(node_id);
+  }
+  a.buffer = pages_[page_index].buffer.get();
+  a.offset = offset;
+  a.size = size;
+  a.page = page_index;
+  stats_.used_bytes += length;
   return a;
 }
 
@@ -134,21 +322,49 @@ void BufferHeap::Release(uint32_t page_index, uint64_t offset, uint64_t length) 
     empty_slots_.push_back(page_index);
     return;
   }
-  uint64_t start = offset;
-  uint64_t end = offset + length;
-  auto next = page.free.lower_bound(start);
-  if (next != page.free.begin()) {
-    auto prev = std::prev(next);
-    if (prev->first + prev->second == start) {
-      start = prev->first;
-      page.free.erase(prev);
-    }
+  const uint64_t start = offset;
+  const uint64_t end = offset + length;
+  const uint32_t left_id = free_by_end_.Find(BoundaryMap::MakeKey(page_index, start));
+  const uint32_t right_id = free_by_start_.Find(BoundaryMap::MakeKey(page_index, end));
+
+  if (left_id != kInvalidNode && right_id != kInvalidNode) {
+    FreeNode& left = nodes_[left_id];
+    const FreeNode& right = nodes_[right_id];
+    const uint64_t right_end = right.offset + right.length;
+    UnlinkBucket(left_id);
+    UnlinkBucket(right_id);
+    free_by_end_.Erase(BoundaryMap::MakeKey(page_index, start));
+    free_by_start_.Erase(BoundaryMap::MakeKey(page_index, end));
+    left.length = right_end - left.offset;
+    free_by_end_.SetExisting(BoundaryMap::MakeKey(page_index, right_end), left_id);
+    ReleaseNode(right_id);
+    LinkBucket(left_id);
+    return;
   }
-  if (next != page.free.end() && next->first == end) {
-    end = next->first + next->second;
-    page.free.erase(next);
+  if (left_id != kInvalidNode) {
+    FreeNode& left = nodes_[left_id];
+    UnlinkBucket(left_id);
+    free_by_end_.Erase(BoundaryMap::MakeKey(page_index, start));
+    left.length = end - left.offset;
+    free_by_end_.Insert(BoundaryMap::MakeKey(page_index, end), left_id);
+    LinkBucket(left_id);
+    return;
   }
-  page.free.emplace(start, end - start);
+  if (right_id != kInvalidNode) {
+    FreeNode& right = nodes_[right_id];
+    const uint64_t right_end = right.offset + right.length;
+    UnlinkBucket(right_id);
+    free_by_start_.Erase(BoundaryMap::MakeKey(page_index, end));
+    right.offset = start;
+    right.length = right_end - start;
+    free_by_start_.Insert(BoundaryMap::MakeKey(page_index, start), right_id);
+    LinkBucket(right_id);
+    return;
+  }
+  const uint32_t id = AllocNode(page_index, start, length);
+  LinkBucket(id);
+  free_by_start_.Insert(BoundaryMap::MakeKey(page_index, start), id);
+  free_by_end_.Insert(BoundaryMap::MakeKey(page_index, end), id);
 }
 
 void BufferHeap::Free(const Allocation& allocation) {

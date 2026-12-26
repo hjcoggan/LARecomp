@@ -1,0 +1,203 @@
+/// Pure segregated size-class bucket math and intrusive doubly-linked
+/// free-list indexing for `src/gpu/buffer_heap.h/.cpp`.
+///
+/// 32 buckets with `bucket = 63 - clz(size >> 8)` clamped to `0..=31`, a
+/// 32-bit `non_empty_mask` queried via `ctz`, and strict O(1) unlink by node ID
+/// so neighbor coalescing never leaves stale bucket entries.
+namespace seg_alloc
+
+pub const NUM_BUCKETS: u32 = 32
+pub const ALIGNMENT: u64 = 256
+pub const INVALID_NODE: u32 = 0xffffffff
+
+pub fn align_up_256(size: u64) -> u64 {
+    if size > 0xffffffffffffff00 {
+        0
+    } else {
+        (size + 255) & 0xffffffffffffff00
+    }
+}
+
+priv fn clz64(v: u64) -> u32 {
+    if v == 0 { return 64 }
+    let n: u32 = 0
+    let x = v
+    if (x & 0xffffffff00000000) == 0 { n += 32; x <<= 32 }
+    if (x & 0xffff000000000000) == 0 { n += 16; x <<= 16 }
+    if (x & 0xff00000000000000) == 0 { n += 8; x <<= 8 }
+    if (x & 0xf000000000000000) == 0 { n += 4; x <<= 4 }
+    if (x & 0xc000000000000000) == 0 { n += 2; x <<= 2 }
+    if (x & 0x8000000000000000) == 0 { n += 1 }
+    n
+}
+
+priv fn ctz32(v: u32) -> u32 {
+    if v == 0 { return 32 }
+    let n: u32 = 0
+    let x = v
+    if (x & 0x0000ffff) == 0 { n += 16; x >>= 16 }
+    if (x & 0x000000ff) == 0 { n += 8; x >>= 8 }
+    if (x & 0x0000000f) == 0 { n += 4; x >>= 4 }
+    if (x & 0x00000003) == 0 { n += 2; x >>= 2 }
+    if (x & 0x00000001) == 0 { n += 1 }
+    n
+}
+
+/// Exact bucket index: `63 - clz(size >> 8)` clamped to `0..=31`.
+pub fn bucket_for_size(size: u64) -> u32 {
+    let units = size >> 8
+    if units == 0 { return 0 }
+    let b = 63 - clz64(units)
+    if b < NUM_BUCKETS { b } else { NUM_BUCKETS - 1 }
+}
+
+/// Starting bucket whose every member is guaranteed >= `aligned_size`.
+pub fn start_bucket_for_alloc(aligned_size: u64) -> u32 {
+    let b = bucket_for_size(aligned_size)
+    let is_pow2 = aligned_size > 0 && (aligned_size & (aligned_size - 1)) == 0
+    if is_pow2 { b } else if b < NUM_BUCKETS - 1 { b + 1 } else { NUM_BUCKETS - 1 }
+}
+
+/// Returns the lowest non-empty bucket >= `start_bucket`, or `INVALID_NODE`.
+pub fn pick_bucket(non_empty_mask: u32, start_bucket: u32) -> u32 {
+    if start_bucket >= NUM_BUCKETS { return INVALID_NODE }
+    let avail = non_empty_mask >> start_bucket
+    if avail == 0 { return INVALID_NODE }
+    start_bucket + ctz32(avail)
+}
+
+/// O(1) push of `node_id` to the head of bucket `b`. Returns updated mask.
+pub fn link_node(
+    mut heads: [u32],
+    mut prevs: [u32],
+    mut nexts: [u32],
+    mut buckets: [u32],
+    mask: u32,
+    node_id: u32,
+    b: u32,
+) -> u32 {
+    let idx = node_id.to_u64()
+    let bi = b.to_u64()
+    let head = heads[bi]
+    buckets[idx] = b
+    prevs[idx] = INVALID_NODE
+    nexts[idx] = head
+    if head != INVALID_NODE {
+        prevs[head.to_u64()] = node_id
+    }
+    heads[bi] = node_id
+    mask | (1u32 << b)
+}
+
+/// Strict O(1) unlink of `node_id` from its intrusive doubly-linked bucket list.
+/// Clears the bit in `mask` immediately when the bucket becomes empty.
+pub fn unlink_node(
+    mut heads: [u32],
+    mut prevs: [u32],
+    mut nexts: [u32],
+    buckets: [u32],
+    mask: u32,
+    node_id: u32,
+) -> u32 {
+    let idx = node_id.to_u64()
+    let b = buckets[idx]
+    let p = prevs[idx]
+    let n = nexts[idx]
+    let new_mask = mask
+    if p != INVALID_NODE {
+        nexts[p.to_u64()] = n
+    } else {
+        heads[b.to_u64()] = n
+        if n == INVALID_NODE {
+            new_mask = new_mask & (0xffffffff ^ (1u32 << b))
+        }
+    }
+    if n != INVALID_NODE {
+        prevs[n.to_u64()] = p
+    }
+    prevs[idx] = INVALID_NODE
+    nexts[idx] = INVALID_NODE
+    new_mask
+}
+
+test "bucket boundaries match 63 - clz(size >> 8) clamped to 0..31" {
+    assert bucket_for_size(0) == 0
+    assert bucket_for_size(255) == 0
+    assert bucket_for_size(256) == 0
+    assert bucket_for_size(257) == 0
+    assert bucket_for_size(align_up_256(257)) == 1
+    assert bucket_for_size(511) == 0
+    assert bucket_for_size(512) == 1
+    assert bucket_for_size(1024) == 2
+    assert bucket_for_size(65536) == 8
+    assert bucket_for_size(16u64 << 20) == 16
+    assert bucket_for_size(1u64 << 39) == 31
+    assert bucket_for_size(0xffffffffffffffff) == 31
+}
+
+test "start_bucket and pick_bucket select guaranteed-fit class in O(1)" {
+    assert start_bucket_for_alloc(256) == 0
+    assert start_bucket_for_alloc(512) == 1
+    assert start_bucket_for_alloc(768) == 2
+    assert start_bucket_for_alloc(65536) == 8
+    assert start_bucket_for_alloc(65536 + 256) == 9
+
+    let mask: u32 = (1u32 << 2) | (1u32 << 8) | (1u32 << 16)
+    assert pick_bucket(mask, 0) == 2
+    assert pick_bucket(mask, 2) == 2
+    assert pick_bucket(mask, 3) == 8
+    assert pick_bucket(mask, 8) == 8
+    assert pick_bucket(mask, 9) == 16
+    assert pick_bucket(mask, 17) == INVALID_NODE
+    assert pick_bucket(0, 0) == INVALID_NODE
+}
+
+test "intrusive doubly-linked list unlink handles head, middle, tail and empty mask" {
+    let heads: [u32; 32] = [INVALID_NODE; 32]
+    let prevs: [u32; 8] = [INVALID_NODE; 8]
+    let nexts: [u32; 8] = [INVALID_NODE; 8]
+    let buckets: [u32; 8] = [0; 8]
+    let mask: u32 = 0
+
+    // Link 0, 1, 2 into bucket 8 -> order is head=2 -> 1 -> 0.
+    mask = link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 0, 8)
+    mask = link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 1, 8)
+    mask = link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 2, 8)
+    assert mask == (1u32 << 8)
+    assert heads[8] == 2 && nexts[2] == 1 && nexts[1] == 0 && prevs[0] == 1
+
+    // Unlink middle (1): 2 -> 0.
+    mask = unlink_node(mut heads, mut prevs, mut nexts, buckets, mask, 1)
+    assert mask == (1u32 << 8)
+    assert heads[8] == 2 && nexts[2] == 0 && prevs[0] == 2
+
+    // Unlink head (2): 0.
+    mask = unlink_node(mut heads, mut prevs, mut nexts, buckets, mask, 2)
+    assert mask == (1u32 << 8)
+    assert heads[8] == 0 && prevs[0] == INVALID_NODE && nexts[0] == INVALID_NODE
+
+    // Unlink last (0): empty bucket clears bit in mask immediately.
+    mask = unlink_node(mut heads, mut prevs, mut nexts, buckets, mask, 0)
+    assert mask == 0 && heads[8] == INVALID_NODE
+    assert pick_bucket(mask, 0) == INVALID_NODE
+}
+
+test "churn relinking across buckets leaves zero stale bits" {
+    let heads: [u32; 32] = [INVALID_NODE; 32]
+    let prevs: [u32; 4] = [INVALID_NODE; 4]
+    let nexts: [u32; 4] = [INVALID_NODE; 4]
+    let buckets: [u32; 4] = [0; 4]
+    let mask: u32 = 0
+
+    let round: u32 = 0
+    while round < 32 {
+        let b = round % 32
+        mask = link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 0, b)
+        mask = link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 1, (b + 5) % 32)
+        mask = unlink_node(mut heads, mut prevs, mut nexts, buckets, mask, 0)
+        mask = unlink_node(mut heads, mut prevs, mut nexts, buckets, mask, 1)
+        assert mask == 0
+        assert heads[b.to_u64()] == INVALID_NODE
+        round += 1
+    }
+}
