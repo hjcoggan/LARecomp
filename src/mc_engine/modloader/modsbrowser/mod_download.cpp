@@ -5,17 +5,22 @@
 #include "mc_engine/modloader/modloader.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
 #include <thread>
+#include <unordered_map>
 
 #include <rex/platform/file.h>
 
@@ -34,6 +39,8 @@ constexpr SocketHandle kNoSocket = INVALID_SOCKET;
 static void CloseSocket(SocketHandle s) { closesocket(s); }
 #else
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -57,6 +64,10 @@ constexpr size_t kMaxManifestBytes = 8u << 20;
 constexpr int kMaxMods = 64;
 constexpr int kTimeoutMs = 15000;
 constexpr uint64_t kMaxImageBytes = 1u << 20;
+constexpr size_t kMaxInfoWorkers = 12;
+constexpr size_t kMaxIdleConnsPerPool = 16;
+constexpr size_t kMaxDnsCacheEntries = 128;
+constexpr auto kDnsCacheTtl = std::chrono::seconds(60);
 
 using download::Utf8;
 
@@ -133,101 +144,383 @@ void EnsureWinsock() {
 #endif
 }
 
-// GET http://host:port/path, body handed to `sink` as it arrives (sink returns
-// false to stop). Plain HTTP/1.1 with Content-Length, which is what the relay
-// sends; anything else is an error.
-bool HttpGet(const std::string& host, uint16_t port, const std::string& path,
-             const std::function<bool(const char*, size_t)>& sink, uint64_t* length, std::string* error) {
-    EnsureWinsock();
+struct CachedAddr {
+    sockaddr_in addr{};
+    std::chrono::steady_clock::time_point expires{};
+};
+
+std::mutex& DnsCacheMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, CachedAddr>& DnsCache() {
+    static auto& cache = larecomp::Leak<std::unordered_map<std::string, CachedAddr>>();
+    return cache;
+}
+
+bool ResolveIpv4(const std::string& connect_host, uint16_t port, bool bypass_cache,
+                 sockaddr_in* out, bool* from_cache) {
+    *from_cache = false;
+    const std::string key = connect_host + ":" + std::to_string(port);
+    const auto now = std::chrono::steady_clock::now();
+    if (!bypass_cache) {
+        std::lock_guard<std::mutex> lk(DnsCacheMutex());
+        auto it = DnsCache().find(key);
+        if (it != DnsCache().end()) {
+            if (now < it->second.expires) {
+                *out = it->second.addr;
+                *from_cache = true;
+                return true;
+            }
+            DnsCache().erase(it);
+        }
+    }
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
-    if (getaddrinfo(larecomp::server_alias::ConnectHost(host).c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) {
-        *error = "cannot resolve " + host;
+    if (getaddrinfo(connect_host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) {
         return false;
     }
-    SocketHandle s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    bool ok = false;
+    if (res->ai_family == AF_INET && res->ai_addrlen >= sizeof(sockaddr_in)) {
+        std::memcpy(out, res->ai_addr, sizeof(sockaddr_in));
+        ok = true;
+    }
+    freeaddrinfo(res);
+    if (ok) {
+        std::lock_guard<std::mutex> lk(DnsCacheMutex());
+        auto& cache = DnsCache();
+        if (cache.size() >= kMaxDnsCacheEntries) {
+            for (auto it = cache.begin(); it != cache.end();) {
+                if (now >= it->second.expires) it = cache.erase(it);
+                else ++it;
+            }
+            if (cache.size() >= kMaxDnsCacheEntries) cache.erase(cache.begin());
+        }
+        cache[key] = CachedAddr{*out, now + kDnsCacheTtl};
+    }
+    return ok;
+}
+
+void InvalidateDnsCache(const std::string& connect_host, uint16_t port) {
+    const std::string key = connect_host + ":" + std::to_string(port);
+    std::lock_guard<std::mutex> lk(DnsCacheMutex());
+    DnsCache().erase(key);
+}
+
+void ConfigureSocket(SocketHandle s) {
     larecomp::online::NoSigpipe(s);
 #ifdef _WIN32
     DWORD tv = kTimeoutMs;
 #else
-    timeval tv{kTimeoutMs / 1000, 0};
+    timeval tv{kTimeoutMs / 1000, (kTimeoutMs % 1000) * 1000};
 #endif
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-    const bool connected = s != kNoSocket && connect(s, res->ai_addr, int(res->ai_addrlen)) == 0;
-    freeaddrinfo(res);
-    if (!connected) {
-        if (s != kNoSocket) CloseSocket(s);
-        *error = "cannot connect to " + host + ":" + std::to_string(port);
-        return false;
-    }
-    const std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
-    if (send(s, req.data(), int(req.size()), larecomp::online::SendFlags()) != int(req.size())) {
+    int nodelay = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+}
+
+SocketHandle ConnectOnce(const sockaddr_in& addr) {
+    SocketHandle s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == kNoSocket) return kNoSocket;
+    ConfigureSocket(s);
+    if (connect(s, reinterpret_cast<const sockaddr*>(&addr), int(sizeof(addr))) != 0) {
         CloseSocket(s);
-        *error = "send failed";
+        return kNoSocket;
+    }
+    return s;
+}
+
+SocketHandle OpenSocket(const std::string& host, uint16_t port, std::string* error) {
+    EnsureWinsock();
+    const std::string connect_host = larecomp::server_alias::ConnectHost(host);
+    sockaddr_in addr{};
+    bool from_cache = false;
+    if (!ResolveIpv4(connect_host, port, false, &addr, &from_cache)) {
+        *error = "cannot resolve " + host;
+        return kNoSocket;
+    }
+    SocketHandle s = ConnectOnce(addr);
+    if (s == kNoSocket && from_cache) {
+        InvalidateDnsCache(connect_host, port);
+        if (ResolveIpv4(connect_host, port, true, &addr, &from_cache)) {
+            s = ConnectOnce(addr);
+        }
+    }
+    if (s == kNoSocket) {
+        *error = "cannot connect to " + host + ":" + std::to_string(port);
+    }
+    return s;
+}
+
+bool SendAll(SocketHandle s, const std::string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        const int n = int(send(s, data.data() + sent, int(data.size() - sent), larecomp::online::SendFlags()));
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        if (n == 0) return false;
+        sent += size_t(n);
+    }
+    return true;
+}
+
+std::string TrimHttp(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string LowerHttp(std::string s) {
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool ParseUint64Strict(const std::string& s, uint64_t* out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t d = uint64_t(c - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return true;
+}
+
+bool HeaderHasToken(const std::string& lower_value, const char* token) {
+    size_t pos = 0;
+    while (pos < lower_value.size()) {
+        size_t comma = lower_value.find(',', pos);
+        if (comma == std::string::npos) comma = lower_value.size();
+        if (TrimHttp(lower_value.substr(pos, comma - pos)) == token) return true;
+        pos = comma + 1;
+    }
+    return false;
+}
+
+bool ParseHttpHeaders(const std::string& headers, uint64_t* content_length, bool* keep_alive,
+                      std::string* error) {
+    const size_t first_nl = headers.find("\r\n");
+    const std::string status_line = first_nl == std::string::npos ? headers : headers.substr(0, first_nl);
+    const bool is_http11 = status_line.rfind("HTTP/1.1 ", 0) == 0;
+    const bool is_http10 = status_line.rfind("HTTP/1.0 ", 0) == 0;
+    if (!is_http11 && !is_http10) {
+        *error = "invalid HTTP response";
         return false;
     }
-    std::string head;
-    std::vector<char> buf(256 * 1024);
-    uint64_t want = UINT64_MAX, got = 0;
-    bool in_body = false, ok = true;
-    for (;;) {
-        const int n = int(recv(s, buf.data(), int(buf.size()), 0));
-        if (n <= 0) break;
-        const char* p = buf.data();
-        size_t left = size_t(n);
-        if (!in_body) {
-            head.append(p, left);
-            const size_t end = head.find("\r\n\r\n");
-            if (end == std::string::npos) {
-                if (head.size() > 16384) break;
-                continue;
+    const size_t sp = status_line.find(' ');
+    const int status = sp == std::string::npos ? 0 : std::atoi(status_line.c_str() + sp + 1);
+    if (status != 200) {
+        *error = "server answered HTTP " + std::to_string(status);
+        return false;
+    }
+    bool has_cl = false;
+    bool conn_close = false;
+    bool conn_keep_alive = false;
+    size_t pos = first_nl == std::string::npos ? headers.size() : first_nl + 2;
+    while (pos < headers.size()) {
+        size_t nl = headers.find("\r\n", pos);
+        if (nl == std::string::npos) nl = headers.size();
+        const std::string line = headers.substr(pos, nl - pos);
+        pos = nl + 2;
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string name = LowerHttp(TrimHttp(line.substr(0, colon)));
+        const std::string val = TrimHttp(line.substr(colon + 1));
+        if (name == "content-length") {
+            uint64_t parsed = 0;
+            if (!ParseUint64Strict(val, &parsed)) {
+                *error = "invalid Content-Length";
+                return false;
             }
-            const int status = std::atoi(head.c_str() + (head.find(' ') == std::string::npos ? 0 : head.find(' ') + 1));
-            if (status != 200) {
-                *error = "server answered HTTP " + std::to_string(status);
-                ok = false;
-                break;
-            }
-            std::string lower = head.substr(0, end);
-            for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
-            const size_t cl = lower.find("content-length:");
-            if (cl == std::string::npos) {
-                *error = "no Content-Length";
-                ok = false;
-                break;
-            }
-            want = std::strtoull(lower.c_str() + cl + 15, nullptr, 10);
-            if (length) *length = want;
-            in_body = true;
-            const std::string body = head.substr(end + 4);
-            head.clear();
-            if (!body.empty()) {
-                got += body.size();
-                if (!sink(body.data(), body.size())) {
-                    ok = false;
-                    *error = "cancelled";
-                    break;
-                }
-            }
-        } else {
-            got += left;
-            if (!sink(p, left)) {
-                ok = false;
-                *error = "cancelled";
-                break;
+            *content_length = parsed;
+            has_cl = true;
+        } else if (name == "connection") {
+            const std::string lv = LowerHttp(val);
+            if (HeaderHasToken(lv, "close")) conn_close = true;
+            if (HeaderHasToken(lv, "keep-alive")) conn_keep_alive = true;
+        } else if (name == "transfer-encoding") {
+            const std::string lv = LowerHttp(val);
+            if (!lv.empty() && lv != "identity") {
+                *error = "unsupported Transfer-Encoding";
+                return false;
             }
         }
-        if (in_body && got >= want) break;
     }
-    CloseSocket(s);
-    if (ok && (!in_body || got != want)) {
-        *error = in_body ? "connection closed early" : "no answer";
-        ok = false;
+    if (!has_cl) {
+        *error = "no Content-Length";
+        return false;
     }
-    return ok;
+    *keep_alive = !conn_close && (is_http11 || conn_keep_alive);
+    return true;
+}
+
+class HttpPool {
+public:
+    HttpPool(std::string host, uint16_t port) : host_(std::move(host)), port_(port) {}
+    HttpPool(const HttpPool&) = delete;
+    HttpPool& operator=(const HttpPool&) = delete;
+    ~HttpPool() {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (SocketHandle s : idle_) CloseSocket(s);
+        idle_.clear();
+    }
+
+    SocketHandle Acquire(bool* reused, std::string* error) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!idle_.empty()) {
+                SocketHandle s = idle_.back();
+                idle_.pop_back();
+                *reused = true;
+                return s;
+            }
+        }
+        *reused = false;
+        return OpenSocket(host_, port_, error);
+    }
+
+    void Release(SocketHandle s) {
+        if (s == kNoSocket) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (idle_.size() < kMaxIdleConnsPerPool) {
+            idle_.push_back(s);
+        } else {
+            CloseSocket(s);
+        }
+    }
+
+    const std::string& host() const { return host_; }
+    uint16_t port() const { return port_; }
+
+private:
+    std::string host_;
+    uint16_t port_;
+    std::mutex mu_;
+    std::vector<SocketHandle> idle_;
+};
+
+// GET http://host:port/path over a keep-alive HTTP/1.1 connection pool, body
+// handed to `sink` as it arrives (sink returns false to stop). Plain HTTP/1.1
+// with Content-Length, which is what the relay sends; cleanly retries once on
+// a fresh socket if a pooled idle connection was closed before any response
+// bytes arrived.
+bool HttpGetPooled(HttpPool& pool, const std::string& path,
+                   const std::function<bool(const char*, size_t)>& sink, uint64_t* length,
+                   std::string* error) {
+    const std::string req =
+        "GET " + path + " HTTP/1.1\r\nHost: " + pool.host() + "\r\nConnection: keep-alive\r\n\r\n";
+    std::vector<char> buf(64 * 1024);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reused = false;
+        SocketHandle s = kNoSocket;
+        if (attempt == 0) {
+            s = pool.Acquire(&reused, error);
+        } else {
+            s = OpenSocket(pool.host(), pool.port(), error);
+        }
+        if (s == kNoSocket) return false;
+
+        if (!SendAll(s, req)) {
+            CloseSocket(s);
+            if (reused && attempt == 0) continue;
+            *error = "send failed";
+            return false;
+        }
+
+        std::string head;
+        uint64_t want = UINT64_MAX, got = 0;
+        bool in_body = false, ok = true, keep_alive = false, extra_bytes = false;
+        bool got_any_byte = false;
+        for (;;) {
+            const int n = int(recv(s, buf.data(), int(buf.size()), 0));
+            if (n < 0) {
+#ifndef _WIN32
+                if (errno == EINTR) continue;
+#endif
+                break;
+            }
+            if (n == 0) break;
+            got_any_byte = true;
+            const char* p = buf.data();
+            size_t left = size_t(n);
+            if (!in_body) {
+                head.append(p, left);
+                const size_t end = head.find("\r\n\r\n");
+                if (end == std::string::npos) {
+                    if (head.size() > 16384) {
+                        *error = "header too large";
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if (!ParseHttpHeaders(head.substr(0, end), &want, &keep_alive, error)) {
+                    ok = false;
+                    break;
+                }
+                if (length) *length = want;
+                in_body = true;
+                const size_t body_start = end + 4;
+                if (body_start < head.size()) {
+                    const size_t avail = head.size() - body_start;
+                    const uint64_t need = want - got;
+                    const size_t take = avail > need ? size_t(need) : avail;
+                    if (avail > need) extra_bytes = true;
+                    if (take > 0) {
+                        got += take;
+                        if (!sink(head.data() + body_start, take)) {
+                            ok = false;
+                            *error = "cancelled";
+                            break;
+                        }
+                    }
+                }
+                head.clear();
+            } else {
+                const uint64_t need = want - got;
+                const size_t take = left > need ? size_t(need) : left;
+                if (left > need) extra_bytes = true;
+                if (take > 0) {
+                    got += take;
+                    if (!sink(p, take)) {
+                        ok = false;
+                        *error = "cancelled";
+                        break;
+                    }
+                }
+            }
+            if (in_body && got >= want) break;
+        }
+
+        const bool completed = ok && in_body && got == want;
+        if (completed && keep_alive && !extra_bytes) {
+            pool.Release(s);
+            return true;
+        }
+        CloseSocket(s);
+        if (!completed && !got_any_byte && reused && attempt == 0) {
+            // Pooled idle socket was closed by peer before replying; retry fresh once.
+            continue;
+        }
+        if (ok && !completed) {
+            *error = in_body ? "connection closed early" : "no answer";
+            ok = false;
+        }
+        return ok;
+    }
+    return false;
 }
 
 std::string UrlEncodePath(const std::string& p) {
@@ -362,14 +655,15 @@ std::string FormatBytes(uint64_t b) {
 ModCheck CheckServerMods(const std::string& host, uint16_t http_port, bool with_info, bool with_images,
                          const fs::path& models_dir) {
     ModCheck check;
+    HttpPool pool(host, http_port);
     std::string text;
     uint64_t length = 0;
-    if (!HttpGet(host, http_port, kModManifestPath,
-                 [&](const char* d, size_t n) {
-                     text.append(d, n);
-                     return text.size() <= kMaxManifestBytes;
-                 },
-                 &length, &check.error))
+    if (!HttpGetPooled(pool, kModManifestPath,
+                       [&](const char* d, size_t n) {
+                           text.append(d, n);
+                           return text.size() <= kMaxManifestBytes;
+                       },
+                       &length, &check.error))
         return check;
 
     // Keyed without letter case: on Windows two names that differ only in case are
@@ -431,33 +725,56 @@ ModCheck CheckServerMods(const std::string& host, uint16_t http_port, bool with_
         m.state = m.need_bytes == 0 && exists ? ModState::kInstalled : exists ? ModState::kOutdated : ModState::kMissing;
     }
     if (with_info) {
-        for (auto& m : check.mods) {
-            auto has = [&](const std::string& path) -> const ModFile* {
-                for (const auto& f : m.files)
-                    if (f.path == path) return &f;
-                return nullptr;
-            };
-            const ModFile* toml = has("mod.toml");
-            if (!toml || toml->bytes > 16384) continue;
-            std::string text, err;
-            if (!HttpGet(host, http_port, std::string(kModFilePrefix) + UrlEncodePath(m.name + "/mod.toml"),
-                         [&](const char* d, size_t n) {
-                             text.append(d, n);
-                             return text.size() <= 16384;
-                         },
-                         nullptr, &err))
-                continue;
-            m.info = ParseModInfo(text);
-            const ModFile* img = m.info.image.empty() ? nullptr : has(m.info.image);
-            if (!with_images || !img || img->bytes > kMaxImageBytes) continue;
+        auto find_file = [](const ServerMod& m, const std::string& path) -> const ModFile* {
+            for (const auto& f : m.files)
+                if (f.path == path) return &f;
+            return nullptr;
+        };
+        std::vector<size_t> todo;
+        todo.reserve(check.mods.size());
+        for (size_t i = 0; i < check.mods.size(); ++i) {
+            const ModFile* toml = find_file(check.mods[i], "mod.toml");
+            if (toml && toml->bytes <= 16384) todo.push_back(i);
+        }
+        auto fetch_one = [&](size_t idx) {
+            ServerMod& m = check.mods[idx];
+            std::string body, err;
+            if (!HttpGetPooled(pool, std::string(kModFilePrefix) + UrlEncodePath(m.name + "/mod.toml"),
+                               [&](const char* d, size_t n) {
+                                   body.append(d, n);
+                                   return body.size() <= 16384;
+                               },
+                               nullptr, &err))
+                return;
+            m.info = ParseModInfo(body);
+            const ModFile* img = m.info.image.empty() ? nullptr : find_file(m, m.info.image);
+            if (!with_images || !img || img->bytes > kMaxImageBytes) return;
             std::vector<uint8_t> bytes;
-            if (HttpGet(host, http_port, std::string(kModFilePrefix) + UrlEncodePath(m.name + "/" + img->path),
-                        [&](const char* d, size_t n) {
-                            bytes.insert(bytes.end(), d, d + n);
-                            return bytes.size() <= kMaxImageBytes;
-                        },
-                        nullptr, &err))
+            if (HttpGetPooled(pool, std::string(kModFilePrefix) + UrlEncodePath(m.name + "/" + img->path),
+                              [&](const char* d, size_t n) {
+                                  bytes.insert(bytes.end(), d, d + n);
+                                  return bytes.size() <= kMaxImageBytes;
+                              },
+                              nullptr, &err))
                 m.image = std::move(bytes);
+        };
+        if (todo.size() == 1) {
+            fetch_one(todo[0]);
+        } else if (todo.size() > 1) {
+            const size_t workers_n = std::min(kMaxInfoWorkers, todo.size());
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(workers_n);
+            for (size_t w = 0; w < workers_n; ++w) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t pos = next.fetch_add(1, std::memory_order_relaxed);
+                        if (pos >= todo.size()) break;
+                        fetch_one(todo[pos]);
+                    }
+                });
+            }
+            for (auto& t : workers) t.join();
         }
     }
     check.ok = true;
@@ -497,6 +814,7 @@ bool DownloadMod(const std::string& host, uint16_t port, const ServerMod& mod, M
         error = "Cannot create download staging for " + mod.name + " (" + ec.message() + ").";
         return false;
     }
+    HttpPool pool(host, port);
     for (const auto& f : mod.files) {
         if (st.cancel.load()) {
             error = "cancelled";
@@ -530,8 +848,8 @@ bool DownloadMod(const std::string& host, uint16_t port, const ServerMod& mod, M
         }
         Fnv1a64 h;
         uint64_t got = 0;
-        const bool ok = HttpGet(
-            host, port, std::string(kModFilePrefix) + UrlEncodePath(mod.name + "/" + f.path),
+        const bool ok = HttpGetPooled(
+            pool, std::string(kModFilePrefix) + UrlEncodePath(mod.name + "/" + f.path),
             [&](const char* d, size_t n) {
                 if (st.cancel.load() || got + n > f.bytes) return false;
                 attempt.NoteActivity();

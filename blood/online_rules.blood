@@ -1,0 +1,177 @@
+// Pure, capability-free rules mirroring the online abuse, RMR rank-cache, and
+// rate-limited log invariants in C++.
+
+priv fn ban_active(until: i64, now_unix: i64) -> bool {
+    until == 0 || until > now_unix
+}
+
+priv fn merge_ban_until(existing: i64, incoming: i64) -> i64 {
+    if existing == 0 || incoming == 0 {
+        0
+    } else if incoming > existing {
+        incoming
+    } else {
+        existing
+    }
+}
+
+priv fn cidr_mask(prefix: u32) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        0xFFFFFFFF
+    } else {
+        0xFFFFFFFF << (32 - prefix)
+    }
+}
+
+priv fn cidr_match(ip: u32, network: u32, prefix: u32) -> bool {
+    if prefix > 32 {
+        return false
+    }
+    let mask = cidr_mask(prefix)
+    (ip & mask) == (network & mask)
+}
+
+priv fn next_ban_expiry(current_min: i64, until: i64, now_unix: i64) -> i64 {
+    if until > now_unix && until < current_min {
+        until
+    } else {
+        current_min
+    }
+}
+
+priv fn rank_cache_valid(
+    revision: u64,
+    cached_revision: u64,
+    ban_gen: u64,
+    cached_ban_gen: u64,
+    ride_ptr: u64,
+    cached_ride_ptr: u64,
+    owner_ptr: u64,
+    cached_owner_ptr: u64,
+    no_bans: bool,
+    cached_has_bans: bool,
+    now_unix: i64,
+    cached_now: i64,
+    next_expiry: i64
+) -> bool {
+    if revision != cached_revision {
+        return false
+    }
+    if no_bans {
+        return !cached_has_bans
+    }
+    // Unversioned non-empty raw ban maps may be recycled or mutated in place.
+    if ban_gen == 0 || !cached_has_bans {
+        return false
+    }
+    if ban_gen != cached_ban_gen || ride_ptr != cached_ride_ptr || owner_ptr != cached_owner_ptr {
+        return false
+    }
+    now_unix >= cached_now && now_unix < next_expiry
+}
+
+priv fn ring_next(index: u64, capacity: u64) -> u64 {
+    if capacity == 0 {
+        0
+    } else if index + 1 >= capacity {
+        0
+    } else {
+        index + 1
+    }
+}
+
+priv fn log_should_emit(has_entry: bool, last_ms: i64, now_ms: i64, interval_ms: i64) -> bool {
+    if !has_entry {
+        return true
+    }
+    if now_ms < last_ms {
+        return true
+    }
+    now_ms - last_ms >= interval_ms
+}
+
+priv fn log_evict_needed(size: u64, max_keys: u64, is_new_key: bool) -> bool {
+    is_new_key && size >= max_keys
+}
+
+test "ban active boundary and permanent overlap rules" {
+    assert ban_active(0, 1700000000)
+    assert ban_active(100, 99)
+    assert !ban_active(100, 100)
+    assert !ban_active(100, 101)
+    assert !ban_active(-5, 0)
+
+    assert merge_ban_until(100, 0) == 0
+    assert merge_ban_until(0, 100) == 0
+    assert merge_ban_until(100, 200) == 200
+    assert merge_ban_until(200, 100) == 200
+}
+
+test "CIDR match handles /0, /24, /32, and out-of-range prefix" {
+    assert cidr_mask(0) == 0
+    assert cidr_mask(32) == 0xFFFFFFFF
+    assert cidr_mask(24) == 0xFFFFFF00
+
+    assert cidr_match(0x00000000, 0x12345678, 0)
+    assert cidr_match(0xFFFFFFFF, 0x00000001, 0)
+    assert cidr_match(0xCB007105, 0xCB0071FF, 24)
+    assert !cidr_match(0xCB007205, 0xCB007100, 24)
+    assert cidr_match(0x01020304, 0x01020304, 32)
+    assert !cidr_match(0x01020305, 0x01020304, 32)
+    assert !cidr_match(0x01020304, 0x01020304, 33)
+}
+
+test "expired host mute shadowed by active CIDR mute" {
+    let now: i64 = 1000
+    let host_until: i64 = 999
+    let net_until: i64 = 1050
+    let host_muted = ban_active(host_until, now)
+    let net_muted = cidr_match(0xCB007105, 0xCB007100, 24) && ban_active(net_until, now)
+    assert !host_muted && net_muted
+    assert !ban_active(net_until, 1050)
+}
+
+test "rank cache expiry, clock rollback, and recycled pointer identity" {
+    let max_i64: i64 = 0x7FFFFFFFFFFFFFFF
+    let next = max_i64
+    next = next_ban_expiry(next, 0, 100)     // permanent ignored
+    next = next_ban_expiry(next, 90, 100)    // expired ignored
+    next = next_ban_expiry(next, 100, 100)   // boundary ignored
+    next = next_ban_expiry(next, 500, 100)
+    next = next_ban_expiry(next, 250, 100)
+    assert next == 250
+
+    // Valid before expiry when revision, generation, and pointers match.
+    assert rank_cache_valid(1, 1, 7, 7, 10, 10, 20, 20, false, true, 249, 100, 250)
+    // Invalid at exact expiry boundary now == until.
+    assert !rank_cache_valid(1, 1, 7, 7, 10, 10, 20, 20, false, true, 250, 100, 250)
+    // Invalid on backward NTP clock jump.
+    assert !rank_cache_valid(1, 1, 7, 7, 10, 10, 20, 20, false, true, 99, 100, 250)
+    // Invalid on revision change (immediate read after write).
+    assert !rank_cache_valid(2, 1, 7, 7, 10, 10, 20, 20, false, true, 120, 100, 250)
+    // Invalid when pointer recycled with new generation.
+    assert !rank_cache_valid(1, 1, 8, 7, 10, 10, 20, 20, false, true, 120, 100, 250)
+    // Unversioned non-empty bans never hit cache.
+    assert !rank_cache_valid(1, 1, 0, 0, 10, 10, 20, 20, false, true, 120, 100, 250)
+    // Empty ban sets hit cache across clock advances.
+    assert rank_cache_valid(1, 1, 0, 0, 0, 0, 0, 0, true, false, 9999, 100, max_i64)
+}
+
+test "rate-limited log ring wraparound, clock rollback, and eviction rules" {
+    assert ring_next(0, 1) == 0
+    assert ring_next(0, 4) == 1
+    assert ring_next(2, 4) == 3
+    assert ring_next(3, 4) == 0
+    assert ring_next(0, 0) == 0
+
+    assert log_should_emit(false, 0, 1000, 5000)
+    assert !log_should_emit(true, 1000, 5999, 5000)
+    assert log_should_emit(true, 1000, 6000, 5000)
+    assert log_should_emit(true, 10000, 5000, 5000)
+
+    assert !log_evict_needed(10, 10, false)
+    assert log_evict_needed(10, 10, true)
+    assert !log_evict_needed(9, 10, true)
+}

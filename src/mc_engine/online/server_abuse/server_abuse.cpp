@@ -954,16 +954,32 @@ std::string FormatBanEntry(const BanEntry& entry) {
   return out;
 }
 
-BanSnapshot::BanSnapshot(std::vector<BanEntry> entries) : entries_(std::move(entries)) {
+namespace {
+std::atomic<uint64_t> g_next_ban_snapshot_generation{1};
+
+inline uint32_t PrefixMask(size_t prefix) {
+  return prefix == 0 ? 0u : (prefix == 32 ? 0xFFFFFFFFu : ~0u << (32 - prefix));
+}
+
+inline bool UntilActive(int64_t until, int64_t now_unix) {
+  return until == 0 || until > now_unix;
+}
+}  // namespace
+
+BanSnapshot::BanSnapshot(std::vector<BanEntry> entries)
+    : generation_(g_next_ban_snapshot_generation.fetch_add(1, std::memory_order_relaxed)),
+      entries_(std::move(entries)) {
   for (const BanEntry& e : entries_) {
     switch (e.kind) {
       case BanKind::kIp:
         MergeBanUntil(ip_bans_, e.ip, e.until);
         break;
       case BanKind::kNet: {
-        const uint32_t mask =
-            e.prefix == 0 ? 0u : (e.prefix == 32 ? 0xFFFFFFFFu : ~0u << (32 - e.prefix));
-        MergeBanUntil(net_bans_[e.prefix], e.network & mask, e.until);
+        if (e.prefix <= 32) {
+          const uint32_t mask = PrefixMask(e.prefix);
+          MergeBanUntil(net_bans_[e.prefix], e.network & mask, e.until);
+          net_prefix_mask_ |= (1ull << e.prefix);
+        }
         break;
       }
       case BanKind::kNic:
@@ -979,6 +995,33 @@ BanSnapshot::BanSnapshot(std::vector<BanEntry> entries) : entries_(std::move(ent
         MergeBanUntil(owner_bans_, e.owner, e.until);
         break;
       case BanKind::kMute:
+        switch (e.mute_kind) {
+          case BanKind::kIp:
+            MergeBanUntil(mute_ip_bans_, e.ip, e.until);
+            break;
+          case BanKind::kNet: {
+            if (e.prefix <= 32) {
+              const uint32_t mask = PrefixMask(e.prefix);
+              MergeBanUntil(mute_net_bans_[e.prefix], e.network & mask, e.until);
+              mute_net_prefix_mask_ |= (1ull << e.prefix);
+            }
+            break;
+          }
+          case BanKind::kNic:
+            MergeBanUntil(mute_nick_bans_, e.nick, e.until);
+            break;
+          case BanKind::kKey:
+            MergeBanUntil(mute_key_bans_, e.key, e.until);
+            break;
+          case BanKind::kRide:
+            MergeBanUntil(mute_ride_bans_, e.ride, e.until);
+            break;
+          case BanKind::kOwner:
+            MergeBanUntil(mute_owner_bans_, e.owner, e.until);
+            break;
+          case BanKind::kMute:
+            break;
+        }
         break;
     }
   }
@@ -990,85 +1033,89 @@ std::shared_ptr<const BanSnapshot> BanSnapshot::Empty() {
 }
 
 bool BanSnapshot::Active(const BanEntry& entry, int64_t now_unix) const {
-  return entry.until == 0 || entry.until > now_unix;
+  return UntilActive(entry.until, now_unix);
 }
 
 bool BanSnapshot::IsBannedAddress(uint32_t ip_host, int64_t now_unix) const {
   const auto ip = ip_bans_.find(ip_host);
-  if (ip != ip_bans_.end() && (ip->second == 0 || ip->second > now_unix)) return true;
-  for (size_t prefix = 0; prefix <= 32; ++prefix) {
-    const uint32_t mask =
-        prefix == 0 ? 0u : (prefix == 32 ? 0xFFFFFFFFu : ~0u << (32 - prefix));
-    const auto it = net_bans_[prefix].find(ip_host & mask);
-    if (it != net_bans_[prefix].end() && (it->second == 0 || it->second > now_unix)) return true;
+  if (ip != ip_bans_.end() && UntilActive(ip->second, now_unix)) return true;
+  uint64_t bits = net_prefix_mask_;
+  while (bits) {
+#if defined(__GNUC__) || defined(__clang__)
+    const size_t prefix = static_cast<size_t>(__builtin_ctzll(bits));
+#else
+    size_t prefix = 0;
+    while (((bits >> prefix) & 1ull) == 0) ++prefix;
+#endif
+    bits &= bits - 1;
+    const auto it = net_bans_[prefix].find(ip_host & PrefixMask(prefix));
+    if (it != net_bans_[prefix].end() && UntilActive(it->second, now_unix)) return true;
   }
   return false;
 }
 
 bool BanSnapshot::IsBannedRide(uint32_t ride_id, int64_t now_unix) const {
   const auto it = ride_bans_.find(ride_id);
-  return it != ride_bans_.end() && (it->second == 0 || it->second > now_unix);
+  return it != ride_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 bool BanSnapshot::IsBannedOwner(uint64_t owner, int64_t now_unix) const {
   const auto it = owner_bans_.find(owner);
-  return it != owner_bans_.end() && (it->second == 0 || it->second > now_unix);
+  return it != owner_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 bool BanSnapshot::IsBannedKey(const std::string& key, int64_t now_unix) const {
   const std::string wanted = LowerAscii(key);
   const auto it = key_bans_.find(wanted);
-  return it != key_bans_.end() && (it->second == 0 || it->second > now_unix);
+  return it != key_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 bool BanSnapshot::IsBannedNick(const std::string& nick, int64_t now_unix) const {
   std::string wanted;
   if (!NormalizeNick(nick, &wanted)) return false;
   const auto it = nick_bans_.find(wanted);
-  return it != nick_bans_.end() && (it->second == 0 || it->second > now_unix);
+  return it != nick_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 bool BanSnapshot::IsMutedAddress(uint32_t ip_host, int64_t now_unix) const {
-  for (const BanEntry& e : entries_) {
-    if (e.kind != BanKind::kMute || !Active(e, now_unix)) continue;
-    if (e.mute_kind == BanKind::kIp && e.ip == ip_host) return true;
-    if (e.mute_kind == BanKind::kNet) {
-      const uint32_t mask = e.prefix == 0 ? 0u : (e.prefix == 32 ? 0xFFFFFFFFu : ~0u << (32 - e.prefix));
-      if ((ip_host & mask) == (e.network & mask)) return true;
-    }
+  const auto ip = mute_ip_bans_.find(ip_host);
+  if (ip != mute_ip_bans_.end() && UntilActive(ip->second, now_unix)) return true;
+  uint64_t bits = mute_net_prefix_mask_;
+  while (bits) {
+#if defined(__GNUC__) || defined(__clang__)
+    const size_t prefix = static_cast<size_t>(__builtin_ctzll(bits));
+#else
+    size_t prefix = 0;
+    while (((bits >> prefix) & 1ull) == 0) ++prefix;
+#endif
+    bits &= bits - 1;
+    const auto it = mute_net_bans_[prefix].find(ip_host & PrefixMask(prefix));
+    if (it != mute_net_bans_[prefix].end() && UntilActive(it->second, now_unix)) return true;
   }
   return false;
 }
 
 bool BanSnapshot::IsMutedKey(const std::string& key, int64_t now_unix) const {
   const std::string wanted = LowerAscii(key);
-  for (const BanEntry& e : entries_)
-    if (e.kind == BanKind::kMute && e.mute_kind == BanKind::kKey && Active(e, now_unix) &&
-        e.key == wanted) return true;
-  return false;
+  const auto it = mute_key_bans_.find(wanted);
+  return it != mute_key_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 bool BanSnapshot::IsMutedNick(const std::string& nick, int64_t now_unix) const {
   std::string wanted;
   if (!NormalizeNick(nick, &wanted)) return false;
-  for (const BanEntry& e : entries_)
-    if (e.kind == BanKind::kMute && e.mute_kind == BanKind::kNic && Active(e, now_unix) &&
-        e.nick == wanted) return true;
-  return false;
+  const auto it = mute_nick_bans_.find(wanted);
+  return it != mute_nick_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 bool BanSnapshot::IsMutedOwner(uint64_t owner, int64_t now_unix) const {
-  for (const BanEntry& e : entries_)
-    if (e.kind == BanKind::kMute && e.mute_kind == BanKind::kOwner && Active(e, now_unix) &&
-        e.owner == owner) return true;
-  return false;
+  const auto it = mute_owner_bans_.find(owner);
+  return it != mute_owner_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 bool BanSnapshot::IsMutedRide(uint32_t ride_id, int64_t now_unix) const {
-  for (const BanEntry& e : entries_)
-    if (e.kind == BanKind::kMute && e.mute_kind == BanKind::kRide && Active(e, now_unix) &&
-        e.ride == ride_id) return true;
-  return false;
+  const auto it = mute_ride_bans_.find(ride_id);
+  return it != mute_ride_bans_.end() && UntilActive(it->second, now_unix);
 }
 
 size_t BanSnapshot::ActiveCount(int64_t now_unix) const {
@@ -1408,26 +1455,59 @@ bool RequestFileWriter::Append(const std::string& line) {
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
       ok = SpoolHandleAllowed(h);
-      LARGE_INTEGER size{};
-      if (ok) ok = GetFileSizeEx(h, &size) && size.QuadPart >= 0;
-      std::string existing;
-      if (ok && size.QuadPart > 0) {
-        existing.resize(static_cast<size_t>(size.QuadPart));
-        LARGE_INTEGER zero{};
-        DWORD read = 0;
-        ok = SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) &&
-             ReadFile(h, existing.data(), static_cast<DWORD>(existing.size()), &read, nullptr) &&
-             read == existing.size();
+      BY_HANDLE_FILE_INFORMATION info{};
+      if (ok) ok = GetFileInformationByHandle(h, &info) != 0;
+      const uint64_t file_size = ok
+          ? ((static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow)
+          : 0;
+      const uint64_t file_index = ok
+          ? ((static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow)
+          : 0;
+      const int64_t mtime_ticks = ok
+          ? static_cast<int64_t>((static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                                 info.ftLastWriteTime.dwLowDateTime)
+          : 0;
+      size_t lines = 0;
+      bool ends_with_nl = true;
+      if (ok) {
+        if (cache_.valid && cache_.dev == info.dwVolumeSerialNumber &&
+            cache_.ino == file_index && cache_.size == file_size &&
+            cache_.mtime_sec == mtime_ticks) {
+          lines = cache_.lines;
+          ends_with_nl = cache_.ends_with_nl;
+        } else {
+          if (file_size > 0) {
+            std::string existing(static_cast<size_t>(file_size), '\0');
+            LARGE_INTEGER zero{};
+            DWORD read = 0;
+            ok = SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) &&
+                 ReadFile(h, existing.data(), static_cast<DWORD>(existing.size()), &read, nullptr) &&
+                 read == existing.size();
+            if (ok) {
+              ends_with_nl = existing.back() == '\n';
+              for (char c : existing)
+                if (c == '\n') ++lines;
+              if (!ends_with_nl) ++lines;
+            }
+          }
+          if (ok) {
+            cache_.valid = true;
+            cache_.dev = info.dwVolumeSerialNumber;
+            cache_.ino = file_index;
+            cache_.size = file_size;
+            cache_.mtime_sec = mtime_ticks;
+            cache_.lines = lines;
+            cache_.ends_with_nl = ends_with_nl;
+          } else {
+            cache_.valid = false;
+          }
+        }
       }
       std::string combined;
       if (ok) {
-        if (!existing.empty() && existing.back() != '\n') combined += "\n";
+        if (file_size > 0 && !ends_with_nl) combined += "\n";
         combined += text;
-        size_t lines = 0;
-        for (char c : existing) if (c == '\n') ++lines;
-        if (!existing.empty() && existing.back() != '\n') ++lines;
-        if (lines + 1 > max_lines_ ||
-            static_cast<uint64_t>(size.QuadPart) + combined.size() > max_bytes_)
+        if (lines + 1 > max_lines_ || file_size + combined.size() > max_bytes_)
           ok = false;
       }
       if (ok) {
@@ -1437,33 +1517,101 @@ bool RequestFileWriter::Append(const std::string& line) {
              WriteFile(h, combined.data(), static_cast<DWORD>(combined.size()), &written,
                        nullptr) &&
              written == combined.size();
+        if (ok) {
+          BY_HANDLE_FILE_INFORMATION after{};
+          if (GetFileInformationByHandle(h, &after)) {
+            cache_.valid = true;
+            cache_.dev = after.dwVolumeSerialNumber;
+            cache_.ino = (static_cast<uint64_t>(after.nFileIndexHigh) << 32) | after.nFileIndexLow;
+            cache_.size = (static_cast<uint64_t>(after.nFileSizeHigh) << 32) | after.nFileSizeLow;
+            cache_.mtime_sec = static_cast<int64_t>(
+                (static_cast<uint64_t>(after.ftLastWriteTime.dwHighDateTime) << 32) |
+                after.ftLastWriteTime.dwLowDateTime);
+            cache_.lines = lines + 1;
+            cache_.ends_with_nl = true;
+          } else {
+            cache_.valid = false;
+          }
+        } else {
+          cache_.valid = false;
+        }
       }
       CloseHandle(h);
+    } else {
+      cache_.valid = false;
     }
 #else
     const int fd = open(path_.c_str(), O_RDWR | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
       struct stat st{};
       ok = fstat(fd, &st) == 0 && SpoolStatAllowed(st, expected_uid_) && st.st_size >= 0;
-      std::string existing;
-      if (ok && st.st_size > 0) {
-        existing.resize(static_cast<size_t>(st.st_size));
-        ssize_t got = 0;
-        while (ok && got < st.st_size) {
-          const ssize_t n = pread(fd, existing.data() + got,
-                                  static_cast<size_t>(st.st_size - got), got);
-          if (n < 0 && errno == EINTR) continue;
-          if (n <= 0) ok = false;
-          else got += n;
+      auto load_times = [](const struct stat& s, int64_t* ms, int64_t* mn, int64_t* cs, int64_t* cn) {
+#if defined(__APPLE__)
+        *ms = static_cast<int64_t>(s.st_mtimespec.tv_sec);
+        *mn = static_cast<int64_t>(s.st_mtimespec.tv_nsec);
+        *cs = static_cast<int64_t>(s.st_ctimespec.tv_sec);
+        *cn = static_cast<int64_t>(s.st_ctimespec.tv_nsec);
+#else
+        *ms = static_cast<int64_t>(s.st_mtim.tv_sec);
+        *mn = static_cast<int64_t>(s.st_mtim.tv_nsec);
+        *cs = static_cast<int64_t>(s.st_ctim.tv_sec);
+        *cn = static_cast<int64_t>(s.st_ctim.tv_nsec);
+#endif
+      };
+      size_t lines = 0;
+      bool ends_with_nl = true;
+      int64_t mtime_sec = 0, mtime_nsec = 0, ctime_sec = 0, ctime_nsec = 0;
+      if (ok) {
+        load_times(st, &mtime_sec, &mtime_nsec, &ctime_sec, &ctime_nsec);
+        const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+        if (cache_.valid &&
+            cache_.dev == static_cast<uint64_t>(st.st_dev) &&
+            cache_.ino == static_cast<uint64_t>(st.st_ino) &&
+            cache_.size == file_size &&
+            cache_.mtime_sec == mtime_sec && cache_.mtime_nsec == mtime_nsec &&
+            cache_.ctime_sec == ctime_sec && cache_.ctime_nsec == ctime_nsec) {
+          lines = cache_.lines;
+          ends_with_nl = cache_.ends_with_nl;
+        } else {
+          if (st.st_size > 0) {
+            std::string existing(static_cast<size_t>(st.st_size), '\0');
+            ssize_t got = 0;
+            while (ok && got < st.st_size) {
+              const ssize_t n = pread(fd, existing.data() + got,
+                                      static_cast<size_t>(st.st_size - got), got);
+              if (n < 0 && errno == EINTR) continue;
+              if (n <= 0) ok = false;
+              else got += n;
+            }
+            if (ok) {
+              ends_with_nl = existing.back() == '\n';
+              for (char c : existing)
+                if (c == '\n') ++lines;
+              if (!ends_with_nl) ++lines;
+            }
+          }
+          if (ok) {
+            cache_.valid = true;
+            cache_.dev = static_cast<uint64_t>(st.st_dev);
+            cache_.ino = static_cast<uint64_t>(st.st_ino);
+            cache_.size = file_size;
+            cache_.mtime_sec = mtime_sec;
+            cache_.mtime_nsec = mtime_nsec;
+            cache_.ctime_sec = ctime_sec;
+            cache_.ctime_nsec = ctime_nsec;
+            cache_.lines = lines;
+            cache_.ends_with_nl = ends_with_nl;
+          } else {
+            cache_.valid = false;
+          }
         }
+      } else {
+        cache_.valid = false;
       }
       std::string combined;
       if (ok) {
-        if (!existing.empty() && existing.back() != '\n') combined += "\n";
+        if (st.st_size > 0 && !ends_with_nl) combined += "\n";
         combined += text;
-        size_t lines = 0;
-        for (char c : existing) if (c == '\n') ++lines;
-        if (!existing.empty() && existing.back() != '\n') ++lines;
         if (lines + 1 > max_lines_ ||
             static_cast<uint64_t>(st.st_size) + combined.size() > max_bytes_)
           ok = false;
@@ -1476,8 +1624,33 @@ bool RequestFileWriter::Append(const std::string& line) {
           if (n <= 0) ok = false;
           else offset += static_cast<size_t>(n);
         }
+        if (ok) {
+          struct stat after{};
+          if (fstat(fd, &after) == 0 && after.st_size >= 0) {
+            load_times(after, &mtime_sec, &mtime_nsec, &ctime_sec, &ctime_nsec);
+            cache_.valid = true;
+            cache_.dev = static_cast<uint64_t>(after.st_dev);
+            cache_.ino = static_cast<uint64_t>(after.st_ino);
+            cache_.size = static_cast<uint64_t>(after.st_size);
+            cache_.mtime_sec = mtime_sec;
+            cache_.mtime_nsec = mtime_nsec;
+            cache_.ctime_sec = ctime_sec;
+            cache_.ctime_nsec = ctime_nsec;
+            cache_.lines = lines + 1;
+            cache_.ends_with_nl = true;
+          } else {
+            cache_.valid = false;
+          }
+        } else {
+          cache_.valid = false;
+        }
       }
-      if (close(fd) != 0) ok = false;
+      if (close(fd) != 0) {
+        ok = false;
+        cache_.valid = false;
+      }
+    } else {
+      cache_.valid = false;
     }
 #endif
   }
@@ -1489,6 +1662,7 @@ bool RequestFileWriter::Clear() {
   bool ok = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    cache_.valid = false;
 #ifdef _WIN32
     HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1521,6 +1695,7 @@ bool RequestFileWriter::ClearConsumed(uint64_t consumed_bytes) {
   bool ok = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    cache_.valid = false;
 #ifdef _WIN32
     HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1656,18 +1831,26 @@ bool RateLimitedLog::Allow(const std::string& key, uint64_t* suppressed_count) {
     if (suppressed_count) *suppressed_count = it->second.suppressed + 1;
     it->second.suppressed = 0;
     it->second.last_ms = now_ms;
+    order_.splice(order_.end(), order_, it->second.order_it);
     ++stats_.emitted;
     return true;
   }
   if (entries_.size() >= max_keys_) {
-    auto oldest = entries_.begin();
-    for (auto scan = entries_.begin(); scan != entries_.end(); ++scan) {
-      if (scan->second.last_ms < oldest->second.last_ms) oldest = scan;
-    }
-    entries_.erase(oldest);
+    std::list<const std::string*> recycled;
+    recycled.splice(recycled.begin(), order_, order_.begin());
+    entries_.erase(*recycled.front());
     ++stats_.evicted;
+    auto [inserted_it, inserted] = entries_.emplace(key, Entry{now_ms, 0, {}});
+    (void)inserted;
+    recycled.front() = &inserted_it->first;
+    order_.splice(order_.end(), recycled, recycled.begin());
+    inserted_it->second.order_it = std::prev(order_.end());
+  } else {
+    auto [inserted_it, inserted] = entries_.emplace(key, Entry{now_ms, 0, {}});
+    (void)inserted;
+    order_.push_back(&inserted_it->first);
+    inserted_it->second.order_it = std::prev(order_.end());
   }
-  entries_.emplace(key, Entry{now_ms, 0});
   if (suppressed_count) *suppressed_count = 1;
   ++stats_.emitted;
   return true;

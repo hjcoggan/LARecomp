@@ -785,14 +785,48 @@ std::vector<const Record*> Store::Ranked(uint32_t min_ratings) const {
   return out;
 }
 
+int64_t Store::ComputeNextBanExpiryLocked() const {
+  int64_t next_expiry = std::numeric_limits<int64_t>::max();
+  auto consider = [&](int64_t until) {
+    if (until > ban_now_unix_ && until < next_expiry) next_expiry = until;
+  };
+  if (ban_sets_.ride_bans) {
+    for (const auto& [id, until] : *ban_sets_.ride_bans) {
+      (void)id;
+      consider(until);
+    }
+  }
+  if (ban_sets_.owner_bans) {
+    for (const auto& [owner, until] : *ban_sets_.owner_bans) {
+      (void)owner;
+      consider(until);
+    }
+  }
+  return next_expiry;
+}
+
 const Store::RankedCache& Store::RankedCached(uint32_t min_ratings, RankedCache& scratch) {
-  if (cache_revision_ != revision_ || cache_ride_bans_ != ban_sets_.ride_bans ||
-      cache_owner_bans_ != ban_sets_.owner_bans || cache_now_ != ban_now_unix_) {
+  const bool ride_empty = !ban_sets_.ride_bans || ban_sets_.ride_bans->empty();
+  const bool owner_empty = !ban_sets_.owner_bans || ban_sets_.owner_bans->empty();
+  const bool no_bans = ride_empty && owner_empty;
+  const bool unversioned_bans = !no_bans && ban_sets_.generation == 0;
+  const bool same_bans = no_bans
+      ? !cache_has_bans_
+      : (!unversioned_bans && cache_has_bans_ &&
+         cache_ban_generation_ == ban_sets_.generation &&
+         cache_ride_bans_ == ban_sets_.ride_bans &&
+         cache_owner_bans_ == ban_sets_.owner_bans);
+  const bool clock_ok = no_bans ||
+      (ban_now_unix_ >= cache_now_ && ban_now_unix_ < next_ban_expiry_);
+  if (cache_revision_ != revision_ || !same_bans || !clock_ok) {
     ranked_cache_.clear();
     cache_revision_ = revision_;
-    cache_ride_bans_ = ban_sets_.ride_bans;
-    cache_owner_bans_ = ban_sets_.owner_bans;
+    cache_ban_generation_ = no_bans ? 0 : ban_sets_.generation;
+    cache_ride_bans_ = no_bans ? nullptr : ban_sets_.ride_bans;
+    cache_owner_bans_ = no_bans ? nullptr : ban_sets_.owner_bans;
+    cache_has_bans_ = !no_bans;
     cache_now_ = ban_now_unix_;
+    next_ban_expiry_ = no_bans ? std::numeric_limits<int64_t>::max() : ComputeNextBanExpiryLocked();
   }
   const uint32_t floor = std::max<uint32_t>(min_ratings, 1);
   auto it = ranked_cache_.find(floor);
@@ -1502,30 +1536,39 @@ bool LoadState(larecomp::online::SqliteDb& db, std::vector<Record>& records,
       r.updated = s.ColumnInt(6);
       r.num_ratings = static_cast<uint32_t>(s.ColumnInt(7));
       r.average = static_cast<float>(s.ColumnDouble(8));
-      larecomp::online::SqliteStatement files;
-      bool fok = false;
-      if (!db.Prepare(files,
-          "SELECT slot, file_id, file_size FROM ride_files WHERE record_id = ? ORDER BY slot;",
-          &detail) || !files.BindInt(1, r.id)) {
+      records.push_back(std::move(r));
+    }
+  }
+  {
+    larecomp::online::SqliteStatement files;
+    bool fok = false;
+    if (!db.Prepare(files,
+        "SELECT record_id, slot, file_id, file_size FROM ride_files ORDER BY record_id, slot;",
+        &detail)) {
+      if (error) *error = "cannot read ride files: " + detail;
+      return false;
+    }
+    size_t rec_idx = 0;
+    for (;;) {
+      if (!files.Step(&fok, &detail)) {
         if (error) *error = "cannot read ride files: " + detail;
         return false;
       }
-      for (;;) {
-        if (!files.Step(&fok, &detail)) {
-          if (error) *error = "cannot read ride files: " + detail;
-          return false;
-        }
-        if (!fok) break;
-        const int slot = static_cast<int>(files.ColumnInt(0));
-        if (slot < 0 || slot >= static_cast<int>(kMaxFiles)) {
-          if (error) *error = "invalid ride file slot";
-          return false;
-        }
-        r.file_ids[static_cast<size_t>(slot)] = static_cast<uint32_t>(files.ColumnInt(1));
-        r.file_sizes[static_cast<size_t>(slot)] = static_cast<uint32_t>(files.ColumnInt(2));
-        if (static_cast<uint32_t>(slot) + 1 > r.file_count) r.file_count = static_cast<uint32_t>(slot) + 1;
+      if (!fok) break;
+      const int64_t rec_id = files.ColumnInt(0);
+      while (rec_idx < records.size() && static_cast<int64_t>(records[rec_idx].id) < rec_id)
+        ++rec_idx;
+      if (rec_idx >= records.size() || static_cast<int64_t>(records[rec_idx].id) != rec_id)
+        continue;
+      const int slot = static_cast<int>(files.ColumnInt(1));
+      if (slot < 0 || slot >= static_cast<int>(kMaxFiles)) {
+        if (error) *error = "invalid ride file slot";
+        return false;
       }
-      records.push_back(std::move(r));
+      Record& r = records[rec_idx];
+      r.file_ids[static_cast<size_t>(slot)] = static_cast<uint32_t>(files.ColumnInt(2));
+      r.file_sizes[static_cast<size_t>(slot)] = static_cast<uint32_t>(files.ColumnInt(3));
+      if (static_cast<uint32_t>(slot) + 1 > r.file_count) r.file_count = static_cast<uint32_t>(slot) + 1;
     }
   }
   {
