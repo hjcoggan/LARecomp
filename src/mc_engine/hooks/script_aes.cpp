@@ -66,7 +66,7 @@ constexpr uint32_t kFirstCheckBytes = 4096;
 constexpr uint32_t kLaterCheckBytes = 256;
 constexpr int kMaxChecks = 32;  // new key schedules checked before the rest are trusted
 
-enum Mode : int { kUnset = 0, kAesNi, kPortable, kOff };
+enum Mode : int { kUnset = 0, kAesNi, kArm64Crypto, kPortable, kOff };
 
 std::atomic<int> g_mode{kUnset};
 std::atomic<uint64_t> g_calls{0};
@@ -92,18 +92,26 @@ Mode ChooseMode() {
         Mode mode = kOff;
         if (kat.aesni_available && kat.aesni_ok) {
             mode = kAesNi;
+        } else if (kat.arm64_aes_available && kat.arm64_aes_ok) {
+            mode = kArm64Crypto;
         } else if (kat.portable_ok) {
             mode = kPortable;
         }
         LARECOMP_APP_INFO("[ScriptAES] known-answer tests (FIPS-197 decryption, AES-128/192/256): portable {}, "
-                          "AES-NI {}; the game's script decryption will use {}",
+                          "AES-NI {}, ARM64 Crypto {}; the game's script decryption will use {}",
                           kat.portable_ok ? "ok" : "FAILED",
                           kat.aesni_available ? (kat.aesni_ok ? "ok" : "FAILED") : "not available",
-                          mode == kAesNi ? "AES-NI" : mode == kPortable ? "the portable code" : "the recompiled code");
-        if (!kat.portable_ok || (kat.aesni_available && !kat.aesni_ok)) {
+                          kat.arm64_aes_available ? (kat.arm64_aes_ok ? "ok" : "FAILED") : "not available",
+                          mode == kAesNi ? "AES-NI"
+                                         : mode == kArm64Crypto ? "ARM64 Crypto"
+                                                                : mode == kPortable ? "the portable code"
+                                                                                    : "the recompiled code");
+        if (!kat.portable_ok || (kat.aesni_available && !kat.aesni_ok) ||
+            (kat.arm64_aes_available && !kat.arm64_aes_ok)) {
             LARECOMP_APP_ERROR("[ScriptAES] a known-answer test FAILED: this is a bug in script_aes.h; the {} path is "
                                "not used",
-                               !kat.portable_ok ? "portable" : "AES-NI");
+                               !kat.portable_ok ? "portable"
+                                                : (kat.aesni_available && !kat.aesni_ok) ? "AES-NI" : "ARM64 Crypto");
         }
         g_mode.store(mode);
     });
@@ -113,6 +121,8 @@ Mode ChooseMode() {
 void Decrypt(Mode mode, const uint8_t* keys, int rounds, uint8_t* data, size_t blocks) {
     if (mode == kAesNi) {
         script_aes::DecryptAesNi(keys, rounds, data, blocks, kPasses);
+    } else if (mode == kArm64Crypto) {
+        script_aes::DecryptArm64Crypto(keys, rounds, data, blocks, kPasses);
     } else {
         script_aes::DecryptPortable(keys, rounds, data, blocks, kPasses);
     }
@@ -204,7 +214,8 @@ extern "C" REX_FUNC(rex_sub_821E1598) {
         const auto t0 = std::chrono::steady_clock::now();
         Decrypt(mode, schedule, static_cast<int>(rounds), expected.data(), sample / 16);
         const auto t1 = std::chrono::steady_clock::now();
-        if (mode == kAesNi) script_aes::DecryptPortable(schedule, static_cast<int>(rounds), portable.data(), sample / 16, kPasses);
+        const bool hw_mode = mode == kAesNi || mode == kArm64Crypto;
+        if (hw_mode) script_aes::DecryptPortable(schedule, static_cast<int>(rounds), portable.data(), sample / 16, kPasses);
         const auto t2 = std::chrono::steady_clock::now();
         RunRecompiled(ctx, base, data, sample, keys, callback);
         const auto t3 = std::chrono::steady_clock::now();
@@ -212,7 +223,7 @@ extern "C" REX_FUNC(rex_sub_821E1598) {
 
         const uint32_t result = ctx.r3.u32;
         const bool same = std::memcmp(bytes, expected.data(), sample) == 0 && result == 1;
-        const bool portable_same = mode != kAesNi || std::memcmp(bytes, portable.data(), sample) == 0;
+        const bool portable_same = !hw_mode || std::memcmp(bytes, portable.data(), sample) == 0;
         const auto ns = [](auto a, auto b) {
             return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
         };
@@ -229,15 +240,16 @@ extern "C" REX_FUNC(rex_sub_821E1598) {
         }
         if (!portable_same) {
             LARECOMP_APP_ERROR("[ScriptAES] the portable path differs from the recompiled code on the same {} bytes "
-                               "(AES-NI agrees): a bug in DecryptPortable, which a CPU without AES-NI would hit",
+                               "(hardware AES agrees): a bug in DecryptPortable, which a CPU without hardware AES would hit",
                                sample);
         }
         MarkChecked(schedule, static_cast<int>(rounds));
         LARECOMP_APP_INFO("[ScriptAES] key schedule checked against the recompiled code: Nr {}, {} bytes identical; "
                           "{}: {} us, recompiled: {} us{}",
-                          rounds, sample, mode == kAesNi ? "AES-NI" : "portable", ns(t0, t1) / 1000,
-                          ns(t2, t3) / 1000,
-                          mode == kAesNi ? (portable_same ? "; the portable path agrees as well" : "") : "");
+                          rounds, sample,
+                          mode == kAesNi ? "AES-NI" : mode == kArm64Crypto ? "ARM64 Crypto" : "portable",
+                          ns(t0, t1) / 1000, ns(t2, t3) / 1000,
+                          hw_mode ? (portable_same ? "; the portable path agrees as well" : "") : "");
     }
 
     if (length > done) {
