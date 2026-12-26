@@ -1,0 +1,171 @@
+// Unit tests for the 2-level L1/L2 page summary bitset (blood/bitset.blood).
+
+priv fn verify_l2_invariant(l1: [u64], l2: [u64]) -> bool {
+    for g in 0..32u64 {
+        let expected: u64 = 0
+        for b in 0..64u64 {
+            if l1[g * 64 + b] != 0 {
+                expected |= 1u64 << b
+            }
+        }
+        if l2[g] != expected {
+            return false
+        }
+    }
+    true
+}
+
+test "empty and out-of-range queries return false without mutating" {
+    let l1: [u64; 2048] = [0; 2048]
+    let l2: [u64; 32] = [0; 32]
+    assert !la_bitset_any(l1, l2, 0, 131071)
+    assert !la_bitset_any(l1, l2, 0, 0)
+    assert !la_bitset_any(l1, l2, 131071, 131071)
+    assert !la_bitset_any(l1, l2, 100, 99)
+    assert !la_bitset_any(l1, l2, 131072, 200000)
+    assert !la_bitset_set(mut l1, mut l2, 131072)
+    assert !la_bitset_clear(mut l1, mut l2, 131072)
+    assert verify_l2_invariant(l1, l2)
+}
+
+test "page 0, last page, 64-page and 4096-page boundaries" {
+    let l1: [u64; 2048] = [0; 2048]
+    let l2: [u64; 32] = [0; 32]
+    for page in [0u32, 63, 64, 4095, 4096, 8191, 8192, 131070, 131071] {
+        assert la_bitset_set(mut l1, mut l2, page)
+        assert la_bitset_any(l1, l2, page, page)
+        assert la_bitset_any(l1, l2, 0, 131071)
+        assert la_bitset_any(l1, l2, page, 131071)
+        if page > 0 {
+            assert !la_bitset_any(l1, l2, 0, page - 1)
+        }
+        if page < 131071 {
+            assert !la_bitset_any(l1, l2, page + 1, 131071)
+        }
+        assert verify_l2_invariant(l1, l2)
+        assert la_bitset_clear(mut l1, mut l2, page)
+        assert !la_bitset_any(l1, l2, 0, 131071)
+        assert verify_l2_invariant(l1, l2)
+    }
+}
+
+test "clearing a page preserves sibling bits in l1 and sibling words in l2" {
+    let l1: [u64; 2048] = [0; 2048]
+    let l2: [u64; 32] = [0; 32]
+    // Same l1 word (0) and sibling l1 word (1) in the same l2 group (0).
+    assert la_bitset_set(mut l1, mut l2, 0)
+    assert la_bitset_set(mut l1, mut l2, 1)
+    assert la_bitset_set(mut l1, mut l2, 64)
+    assert verify_l2_invariant(l1, l2)
+
+    assert la_bitset_clear(mut l1, mut l2, 0)
+    assert !la_bitset_any(l1, l2, 0, 0)
+    assert la_bitset_any(l1, l2, 1, 1)
+    assert la_bitset_any(l1, l2, 64, 64)
+    assert l2[0] == 3
+    assert verify_l2_invariant(l1, l2)
+
+    assert la_bitset_clear(mut l1, mut l2, 1)
+    assert !la_bitset_any(l1, l2, 0, 63)
+    assert la_bitset_any(l1, l2, 64, 64)
+    assert l2[0] == 2
+    assert verify_l2_invariant(l1, l2)
+
+    assert la_bitset_clear(mut l1, mut l2, 64)
+    assert !la_bitset_any(l1, l2, 0, 131071)
+    assert l2[0] == 0
+    assert verify_l2_invariant(l1, l2)
+}
+
+test "set_range_touched and clear_touched preserve exact l2 invariant and handle disjoint spans" {
+    let l1: [u64; 2048] = [0; 2048]
+    let l2: [u64; 32] = [0; 32]
+    let touched: [u32; 2048] = [0; 2048]
+    let count: u32 = 0
+
+    // Two disjoint spans sharing l2 group 0 (pages 10..20 and 70..80).
+    count = la_bitset_set_range_touched(mut l1, mut l2, mut touched, count, 2048, 10, 20)
+    assert count == 1
+    assert !la_bitset_any(l1, l2, 70, 80)
+    count = la_bitset_set_range_touched(mut l1, mut l2, mut touched, count, 2048, 70, 80)
+    assert count == 2
+    assert la_bitset_any(l1, l2, 10, 20)
+    assert la_bitset_any(l1, l2, 70, 80)
+    assert !la_bitset_any(l1, l2, 21, 69)
+    assert verify_l2_invariant(l1, l2)
+
+    // Wide span crossing multiple l2 groups (4000..12500).
+    count = la_bitset_set_range_touched(mut l1, mut l2, mut touched, count, 2048, 4000, 12500)
+    assert la_bitset_any(l1, l2, 12500, 12500)
+    assert !la_bitset_any(l1, l2, 12501, 131071)
+    assert verify_l2_invariant(l1, l2)
+
+    // Re-adding an already-set range must not duplicate touched entries.
+    let before = count
+    count = la_bitset_set_range_touched(mut l1, mut l2, mut touched, count, 2048, 4096, 8192)
+    assert count == before
+    assert verify_l2_invariant(l1, l2)
+
+    // Clear all touched words.
+    assert la_bitset_clear_touched(mut l1, mut l2, touched, count)
+    assert !la_bitset_any(l1, l2, 0, 131071)
+    assert verify_l2_invariant(l1, l2)
+}
+
+test "set_range_touched overflow leaves state unchanged and clear_touched preserves untouched sibling words" {
+    let l1: [u64; 2048] = [0; 2048]
+    let l2: [u64; 32] = [0; 32]
+    let touched: [u32; 4] = [0; 4]
+
+    // Set a word in l2 group 0 that is NOT in touched.
+    assert la_bitset_set(mut l1, mut l2, 64)
+    // Add a range in word 0 into touched.
+    let c = la_bitset_set_range_touched(mut l1, mut l2, mut touched, 0, 4, 0, 10)
+    assert c == 1
+    // Overflow request spanning 5 new words with only 3 slots left must fail without mutation.
+    assert la_bitset_set_range_touched(mut l1, mut l2, mut touched, c, 4, 1000, 1320) == 0xffffffff
+    assert !la_bitset_any(l1, l2, 1000, 1320)
+    assert verify_l2_invariant(l1, l2)
+
+    // Clearing touched clears word 0 only; sibling word 1 (page 64) in l2 group 0 stays set.
+    assert la_bitset_clear_touched(mut l1, mut l2, touched, c)
+    assert !la_bitset_any(l1, l2, 0, 63)
+    assert la_bitset_any(l1, l2, 64, 64)
+    assert verify_l2_invariant(l1, l2)
+}
+
+test "clamped range covering past kPageCount-1 matches in-bounds" {
+    let l1: [u64; 2048] = [0; 2048]
+    let l2: [u64; 32] = [0; 32]
+    let touched: [u32; 2048] = [0; 2048]
+    let c = la_bitset_set_range_touched(mut l1, mut l2, mut touched, 0, 2048, 131070, 140000)
+    assert c == 1
+    assert la_bitset_any(l1, l2, 131071, 200000)
+    assert !la_bitset_any(l1, l2, 0, 131069)
+    assert verify_l2_invariant(l1, l2)
+    assert la_bitset_clear_touched(mut l1, mut l2, touched, c)
+    assert !la_bitset_any(l1, l2, 0, 131071)
+    assert verify_l2_invariant(l1, l2)
+}
+
+test "any_and_set_touched detects overlap without mutating and inserts disjoint spans" {
+    let l1: [u64; 2048] = [0; 2048]
+    let l2: [u64; 32] = [0; 32]
+    let touched: [u32; 2048] = [0; 2048]
+    let c = la_bitset_any_and_set_touched(mut l1, mut l2, mut touched, 0, 2048, 10, 20)
+    assert c == 1
+    // Single-page overlap at span boundary returns overlap sentinel and does not insert 21..30.
+    assert la_bitset_any_and_set_touched(mut l1, mut l2, mut touched, c, 2048, 20, 30) == 0xfffffffe
+    assert !la_bitset_any(l1, l2, 21, 30)
+    assert verify_l2_invariant(l1, l2)
+    // Adjacent non-overlapping span succeeds in same word without duplicating touched entry.
+    c = la_bitset_any_and_set_touched(mut l1, mut l2, mut touched, c, 2048, 21, 30)
+    assert c == 1
+    // Disjoint span in sibling l1 word inside same l2 group succeeds.
+    c = la_bitset_any_and_set_touched(mut l1, mut l2, mut touched, c, 2048, 70, 80)
+    assert c == 2
+    assert verify_l2_invariant(l1, l2)
+    assert la_bitset_clear_touched(mut l1, mut l2, touched, c)
+    assert !la_bitset_any(l1, l2, 0, 131071)
+    assert verify_l2_invariant(l1, l2)
+}

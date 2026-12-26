@@ -1366,14 +1366,17 @@ target_include_directories(larecomp_render_wait_rules_test PRIVATE
 target_link_libraries(larecomp_render_wait_rules_test PRIVATE
     rex::xenos rex::kernel Threads::Threads)
 if(TARGET la_blood)
-    # Only the decoder needs the generated ABI in the renderer object library.
-    set_property(SOURCE texture_decode.cpp APPEND PROPERTY COMPILE_DEFINITIONS LARECOMP_BLOOD=1)
-    set_property(SOURCE texture_decode.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PROJECT_BINARY_DIR}")
+    # Only the decoder and resolve memory need the generated ABI in the renderer object library.
+    set_property(SOURCE texture_decode.cpp resolve_memory.cpp APPEND PROPERTY COMPILE_DEFINITIONS LARECOMP_BLOOD=1)
+    set_property(SOURCE texture_decode.cpp resolve_memory.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PROJECT_BINARY_DIR}")
     add_dependencies(larecomp_gpu la_blood_build)
     target_link_libraries(larecomp_render_wait_rules_test PRIVATE la_blood)
     add_executable(larecomp_blood_reach_test EXCLUDE_FROM_ALL blood_reach_test.cpp)
     target_link_libraries(larecomp_blood_reach_test PRIVATE la_blood rex::xenos)
+    add_executable(larecomp_blood_bitset_test EXCLUDE_FROM_ALL blood_bitset_test.cpp)
+    target_link_libraries(larecomp_blood_bitset_test PRIVATE la_blood)
 endif()
+add_executable(larecomp_bitset_fallback_test EXCLUDE_FROM_ALL blood_bitset_test.cpp)
 if(WIN32)
     target_link_libraries(larecomp_render_wait_rules_test PRIVATE winmm)
 endif()

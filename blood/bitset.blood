@@ -1,0 +1,204 @@
+// Two-level L1/L2 page summary bitset covering kPageCount = 131072 (512 MiB of 4 KiB pages):
+//   l1: 2048 x u64 (16 KiB) -- bit (page & 63) of l1[page >> 6]
+//   l2:   32 x u64 (256 B)  -- bit ((page >> 6) & 63) of l2[page >> 12]
+//
+// Invariant: bit b of l2[g] is 1 iff l1[g * 64 + b] != 0.
+
+priv fn range_mask(lo: u32, hi: u32) -> u64 {
+    let lo_mask: u64 = 0xffffffffffffffffu64 << lo
+    let hi_mask: u64 = 0xffffffffffffffffu64 >> (63 - hi)
+    lo_mask & hi_mask
+}
+
+priv fn bitset_any_inner(l1: [u64], l2: [u64], first: u32, end: u32) -> bool {
+    let w0 = first >> 6
+    let w1 = end >> 6
+    let b0 = first & 63
+    let b1 = end & 63
+    if w0 == w1 {
+        return (l1[w0.to_u64()] & range_mask(b0, b1)) != 0
+    }
+    if (l1[w0.to_u64()] & (0xffffffffffffffffu64 << b0)) != 0 {
+        return true
+    }
+    if (l1[w1.to_u64()] & (0xffffffffffffffffu64 >> (63 - b1))) != 0 {
+        return true
+    }
+    if w0 + 1 < w1 {
+        let m0 = w0 + 1
+        let m1 = w1 - 1
+        let g0 = m0 >> 6
+        let g1 = m1 >> 6
+        let gb0 = m0 & 63
+        let gb1 = m1 & 63
+        if g0 == g1 {
+            return (l2[g0.to_u64()] & range_mask(gb0, gb1)) != 0
+        }
+        if (l2[g0.to_u64()] & (0xffffffffffffffffu64 << gb0)) != 0 {
+            return true
+        }
+        if (l2[g1.to_u64()] & (0xffffffffffffffffu64 >> (63 - gb1))) != 0 {
+            return true
+        }
+        let g = g0 + 1
+        while g < g1 {
+            if l2[g.to_u64()] != 0 {
+                return true
+            }
+            g += 1
+        }
+    }
+    false
+}
+
+priv fn bitset_set_range_touched_inner(mut l1: [u64], mut l2: [u64], mut touched: [u32],
+                                      touched_count: u32, cap: u32,
+                                      first: u32, end: u32) -> u32 {
+    let w0 = first >> 6
+    let w1 = end >> 6
+    let b0 = first & 63
+    let b1 = end & 63
+    let span_words = w1 - w0 + 1
+    if span_words > cap - touched_count {
+        let needed: u32 = 0
+        let scan = w0
+        while scan <= w1 {
+            if l1[scan.to_u64()] == 0 { needed += 1 }
+            scan += 1
+        }
+        if needed > cap - touched_count {
+            return 0xffffffff
+        }
+    }
+    let count = touched_count
+    if w0 == w1 {
+        let wi = w0.to_u64()
+        if l1[wi] == 0 {
+            touched[count.to_u64()] = w0
+            count += 1
+            l2[(w0 >> 6).to_u64()] |= 1u64 << (w0 & 63)
+        }
+        l1[wi] |= range_mask(b0, b1)
+        return count
+    }
+    let wi0 = w0.to_u64()
+    if l1[wi0] == 0 {
+        touched[count.to_u64()] = w0
+        count += 1
+        l2[(w0 >> 6).to_u64()] |= 1u64 << (w0 & 63)
+    }
+    l1[wi0] |= 0xffffffffffffffffu64 << b0
+    let w = w0 + 1
+    while w < w1 {
+        let wi = w.to_u64()
+        if l1[wi] == 0 {
+            touched[count.to_u64()] = w
+            count += 1
+            l2[(w >> 6).to_u64()] |= 1u64 << (w & 63)
+        }
+        l1[wi] = 0xffffffffffffffffu64
+        w += 1
+    }
+    let wi1 = w1.to_u64()
+    if l1[wi1] == 0 {
+        touched[count.to_u64()] = w1
+        count += 1
+        l2[(w1 >> 6).to_u64()] |= 1u64 << (w1 & 63)
+    }
+    l1[wi1] |= 0xffffffffffffffffu64 >> (63 - b1)
+    count
+}
+
+// Returns true if any bit in the inclusive page range [first, last] is set.
+// Out-of-range indices are handled safely (first > last or first >= 131072 => false;
+// last is clamped to 131071).
+@export("la_bitset_any")
+pub fn la_bitset_any(l1: [u64], l2: [u64], first: u32, last: u32) -> bool {
+    if l1.len() < 2048 || l2.len() < 32 { return false }
+    if first > last || first >= 131072 { return false }
+    let end = if last >= 131072 { 131071u32 } else { last }
+    bitset_any_inner(l1, l2, first, end)
+}
+
+// Sets the bit for `page` in l1 and updates its corresponding l2 summary bit.
+@export("la_bitset_set")
+pub fn la_bitset_set(mut l1: [u64], mut l2: [u64], page: u32) -> bool {
+    if l1.len() < 2048 || l2.len() < 32 || page >= 131072 { return false }
+    let w = page >> 6
+    let b = page & 63
+    let wi = w.to_u64()
+    if l1[wi] == 0 {
+        l2[(w >> 6).to_u64()] |= 1u64 << (w & 63)
+    }
+    l1[wi] |= 1u64 << b
+    true
+}
+
+// Clears the bit for `page` in l1. Clears the single corresponding bit in l2 ONLY
+// when l1[page >> 6] becomes 0, never disturbing sibling l1 words in the same l2 group.
+@export("la_bitset_clear")
+pub fn la_bitset_clear(mut l1: [u64], mut l2: [u64], page: u32) -> bool {
+    if l1.len() < 2048 || l2.len() < 32 || page >= 131072 { return false }
+    let w = page >> 6
+    let b = page & 63
+    let wi = w.to_u64()
+    let updated = l1[wi] & (0xffffffffffffffffu64 ^ (1u64 << b))
+    l1[wi] = updated
+    if updated == 0 {
+        l2[(w >> 6).to_u64()] &= 0xffffffffffffffffu64 ^ (1u64 << (w & 63))
+    }
+    true
+}
+
+// Sets every bit in the inclusive page range [first, last] and appends each newly
+// non-zero l1 word index to touched[0..min(max_touched, touched.len())].
+// Returns the updated touched_count, or 0xffffffff on invalid input or capacity
+// overflow without mutating l1, l2, or touched.
+@export("la_bitset_set_range_touched")
+pub fn la_bitset_set_range_touched(mut l1: [u64], mut l2: [u64], mut touched: [u32],
+                                   touched_count: u32, max_touched: u32,
+                                   first: u32, last: u32) -> u32 {
+    if l1.len() < 2048 || l2.len() < 32 { return 0xffffffff }
+    let cap = std.num.min(max_touched, touched.len().to_u32())
+    if touched_count > cap { return 0xffffffff }
+    if first > last || first >= 131072 { return touched_count }
+    let end = if last >= 131072 { 131071u32 } else { last }
+    bitset_set_range_touched_inner(mut l1, mut l2, mut touched, touched_count, cap, first, end)
+}
+
+// Combined wave overlap check + insert for Record().
+// Returns 0xfffffffe if any bit in [first, last] is already set (no mutation).
+// Returns 0xffffffff on invalid input or capacity overflow (no mutation).
+// Otherwise sets [first, last], records newly non-zero l1 word indices in touched,
+// and returns the updated touched_count.
+@export("la_bitset_any_and_set_touched")
+pub fn la_bitset_any_and_set_touched(mut l1: [u64], mut l2: [u64], mut touched: [u32],
+                                       touched_count: u32, max_touched: u32,
+                                       first: u32, last: u32) -> u32 {
+    if l1.len() < 2048 || l2.len() < 32 { return 0xffffffff }
+    let cap = std.num.min(max_touched, touched.len().to_u32())
+    if touched_count > cap { return 0xffffffff }
+    if first > last || first >= 131072 { return touched_count }
+    let end = if last >= 131072 { 131071u32 } else { last }
+    if bitset_any_inner(l1, l2, first, end) { return 0xfffffffe }
+    bitset_set_range_touched_inner(mut l1, mut l2, mut touched, touched_count, cap, first, end)
+}
+
+// Clears each l1 word listed in touched[0..touched_count] and its corresponding single
+// bit in l2. Safe even when sibling l1 words in the same 64-word l2 group remain set.
+@export("la_bitset_clear_touched")
+pub fn la_bitset_clear_touched(mut l1: [u64], mut l2: [u64],
+                               touched: [u32], touched_count: u32) -> bool {
+    if l1.len() < 2048 || l2.len() < 32 { return false }
+    let n = std.num.min(touched_count, touched.len().to_u32())
+    let i: u32 = 0
+    while i < n {
+        let w = touched[i.to_u64()]
+        if w < 2048 {
+            l1[w.to_u64()] = 0
+            l2[(w >> 6).to_u64()] &= 0xffffffffffffffffu64 ^ (1u64 << (w & 63))
+        }
+        i += 1
+    }
+    true
+}
