@@ -148,6 +148,57 @@ int main(int argc, char** argv) {
           "samples united, same car and mod replaced");
     Check(!merge::MergeSampleList(one, Text("nonsense"), out, error), "bad list is refused");
 
+    {
+        // Empty inputs.
+        Check(merge::MergeSampleList(Bytes{}, Bytes{}, out, error) && out.empty(),
+              "samples: both empty");
+        Check(merge::MergeSampleList(Bytes{}, one, out, error) &&
+                  std::string(out.begin(), out.end()) ==
+                      "sample\n{\n name car_a\n mod 0\n speed 1\n}\r\n",
+              "samples: empty under");
+        Check(merge::MergeSampleList(one, Bytes{}, out, error) &&
+                  std::string(out.begin(), out.end()) ==
+                      "sample\n{\n name car_a\n mod 0\n speed 1\n}\r\n",
+              "samples: empty over");
+
+        // Duplicates in under: the first occurrence is replaced and the second stays.
+        const Bytes dup_under = Text(
+            "sample { name dup mod 0 v 1 }\n"
+            "sample { name mid mod 0 v 0 }\n"
+            "sample { name DUP mod 0 v 2 }\n");
+        const Bytes dup_over = Text(
+            "sample { name dup mod 0 v 3 }\n"
+            "sample { name fresh mod 1 v 4 }\n"
+            "sample { name FRESH mod 1 v 5 }\n");
+        Check(merge::MergeSampleList(dup_under, dup_over, out, error) &&
+                  std::string(out.begin(), out.end()) ==
+                      "sample { name dup mod 0 v 3 }\r\n"
+                      "sample { name mid mod 0 v 0 }\r\n"
+                      "sample { name DUP mod 0 v 2 }\r\n"
+                      "sample { name FRESH mod 1 v 5 }\r\n",
+              "samples: duplicates keep first under slot and collapse new over duplicates");
+
+        // Long non-SSO names and mods trigger heap allocations on replace and append.
+        const std::string long_a(128, 'a');
+        const std::string long_b(128, 'b');
+        const std::string long_mod(96, 'm');
+        const std::string long_under_s =
+            "sample { name " + long_a + " mod " + long_mod + " v 1 }\n"
+            "sample { name " + long_a + " mod " + long_mod + " v 2 }\n";
+        const std::string long_over_s =
+            "sample { name " + long_a + " mod " + long_mod + " v 3 }\n"
+            "sample { name " + long_b + " mod " + long_mod + " v 4 }\n"
+            "sample { name " + long_b + " mod " + long_mod + " v 5 }\n";
+        const std::string long_expected =
+            "sample { name " + long_a + " mod " + long_mod + " v 3 }\r\n"
+            "sample { name " + long_a + " mod " + long_mod + " v 2 }\r\n"
+            "sample { name " + long_b + " mod " + long_mod + " v 5 }\r\n";
+        Check(merge::MergeSampleList(Bytes(long_under_s.begin(), long_under_s.end()),
+                                     Bytes(long_over_s.begin(), long_over_s.end()), out, error) &&
+                  std::string(out.begin(), out.end()) == long_expected,
+              "samples: long non-SSO ids stay valid on replace and append");
+    }
+
     // Six languages with English alone: the layout FillEmptyPortuguese reads.
     {
         const Bytes two_languages = Table({{1, 'D'}});
