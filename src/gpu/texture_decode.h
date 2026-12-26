@@ -54,8 +54,8 @@ struct Source {
 uint32_t BlockOffset(const Source& source, uint32_t x, uint32_t y);
 
 // One past the highest byte any block [0, width) x [0, height) of the level
-// touches. Exact for tiled storage, by visiting every block: no shortcut over
-// the swizzle is exact (the legacy runtime measured 1728 wrong of 28875
+// touches. For tiled storage use the exact Blood search when available,
+// otherwise scan every block. The last tile alone is insufficient (1728 wrong of 28875
 // extents for "the last macro-tile row", memory project_native_gfx_tiled_reach).
 uint64_t Reach(const Source& source, uint32_t width_blocks, uint32_t height_blocks);
 

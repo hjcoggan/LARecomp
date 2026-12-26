@@ -1,0 +1,163 @@
+// Tests for `la_tiled_reach` (blood/reach.blood, global namespace).
+//
+// The oracle below is an independent brute-force transcription of
+// rex::xenos::GetTiledOffset2D from ../LAR-RXSDK/src/xenos/texture_layout.cpp
+// (pitch rounded up to a multiple of 32 blocks, then the macro/micro
+// address shuffle), plus the tiled branch of `Reach` in
+// src/gpu/texture_decode.cpp: for every block in the rectangle, the end
+// is the block offset rounded down to the `unit` boundary plus `unit`,
+// and the result is the maximum of those ends (0 when empty).
+//
+// Supported inputs only: log_bytes 0..=4 (1, 2, 4, 8, 16 bytes per block),
+// unit a power of two in 1..=16, pitch_blocks >= 1, and the rectangle
+// well inside the 8192-block supported range. `unit` is the effective
+// aligned unit Reach passes: max(SwapUnit(endian), bytes_per_block), so
+// endian swaps can make it larger than the block size.
+//
+// `la_tiled_reach` is @export, so Blood only allows calling it directly
+// in a test body; every comparison below is therefore written out.
+
+priv fn oracle_offset(x: u32, y: u32, pitch: u32, log_bytes: u32) -> u32 {
+    let pitch_aligned = (pitch + 31) & 0xffffffe0
+    let macro = ((x >> 5) + (y >> 5) * (pitch_aligned >> 5)) << (log_bytes + 7)
+    let micro = ((x & 7) + ((y & 14) << 2)) << log_bytes
+    let offset = macro + ((micro & 0xfffffff0) << 1) + (micro & 15) + ((y & 1) << 4)
+    ((offset & 0xfffffe00) << 3) + ((y & 16) << 7) + ((offset & 448) << 2) +
+        (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset & 63)
+}
+
+priv fn oracle_reach(x: u32, y: u32, width: u32, height: u32,
+                     pitch_blocks: u32, log_bytes: u32, unit: u32) -> u64 {
+    if width == 0 || height == 0 { return 0 }
+    let best: u64 = 0
+    let dy = 0
+    while dy < height {
+        let dx = 0
+        while dx < width {
+            let off = oracle_offset(x + dx, y + dy, pitch_blocks, log_bytes)
+            let end = off - off % unit + unit
+            if end.to_u64() > best { best = end.to_u64() }
+            dx += 1
+        }
+        dy += 1
+    }
+    best
+}
+
+test "empty rectangles return zero" {
+    for pitch in [1u32, 32, 64] {
+        for log_bytes in 0..5u32 {
+            assert la_tiled_reach(0, 0, 0, 4, pitch, log_bytes, 4) == 0
+            assert la_tiled_reach(0, 0, 4, 0, pitch, log_bytes, 4) == 0
+            assert la_tiled_reach(0, 0, 0, 0, pitch, log_bytes, 4) == 0
+        }
+    }
+    // Offsets do not resurrect an empty rectangle.
+    assert la_tiled_reach(31, 31, 0, 1, 32, 2, 4) == 0
+    assert la_tiled_reach(31, 31, 1, 0, 32, 2, 4) == 0
+    assert la_tiled_reach(8191, 8191, 0, 0, 32, 0, 1) == 0
+}
+
+test "single block at the origin reaches exactly one unit" {
+    // GetTiledOffset2D(0, 0, ...) is 0 for every block size and pitch.
+    for pitch in [1u32, 2, 31, 32, 33, 64, 96] {
+        for log_bytes in 0..5u32 {
+            for unit in [1u32, 2, 4, 8, 16] {
+                assert la_tiled_reach(0, 0, 1, 1, pitch, log_bytes, unit) == unit.to_u64()
+            }
+        }
+    }
+}
+
+test "single-block offsets follow the micro address" {
+    // 1-byte blocks, pitch 32, unit 1: offset(1, 0) = 1, offset(0, 1) = 16.
+    assert la_tiled_reach(1, 0, 1, 1, 32, 0, 1) == 2
+    assert la_tiled_reach(0, 1, 1, 1, 32, 0, 1) == 17
+    // With a wider unit the end is the unit boundary at or below the
+    // offset, plus one unit: an offset already on a boundary still
+    // reaches one unit past it.
+    assert la_tiled_reach(1, 0, 1, 1, 32, 0, 4) == 4
+    assert la_tiled_reach(0, 1, 1, 1, 32, 0, 4) == 20
+    assert la_tiled_reach(0, 1, 1, 1, 32, 0, 16) == 32
+    assert la_tiled_reach(31, 31, 1, 1, 32, 2, 4) == oracle_reach(31, 31, 1, 1, 32, 2, 4)
+    assert la_tiled_reach(32, 32, 1, 1, 32, 2, 4) == oracle_reach(32, 32, 1, 1, 32, 2, 4)
+    assert la_tiled_reach(33, 17, 1, 1, 64, 4, 16) == oracle_reach(33, 17, 1, 1, 64, 4, 16)
+}
+
+test "all block sizes and units at the origin" {
+    for log_bytes in 0..5u32 {
+        for unit in [1u32, 2, 4, 8, 16] {
+            assert la_tiled_reach(0, 0, 1, 1, 32, log_bytes, unit) == oracle_reach(0, 0, 1, 1, 32, log_bytes, unit)
+            assert la_tiled_reach(0, 0, 2, 3, 32, log_bytes, unit) == oracle_reach(0, 0, 2, 3, 32, log_bytes, unit)
+            assert la_tiled_reach(0, 0, 8, 8, 32, log_bytes, unit) == oracle_reach(0, 0, 8, 8, 32, log_bytes, unit)
+            assert la_tiled_reach(0, 0, 9, 9, 32, log_bytes, unit) == oracle_reach(0, 0, 9, 9, 32, log_bytes, unit)
+            assert la_tiled_reach(0, 0, 32, 32, 32, log_bytes, unit) == oracle_reach(0, 0, 32, 32, 32, log_bytes, unit)
+        }
+    }
+}
+
+test "offsets and small pitches" {
+    // Pitches below 32 round up to 32 in GetTiledOffset2D; 33 rounds to 64.
+    for pitch in [1u32, 5, 17, 31, 32, 33, 64, 96] {
+        for ox in [0u32, 1, 7, 31, 32, 33, 63] {
+            for oy in [0u32, 1, 9, 17, 31, 32, 63] {
+                assert la_tiled_reach(ox, oy, 1, 1, pitch, 2, 4) == oracle_reach(ox, oy, 1, 1, pitch, 2, 4)
+                assert la_tiled_reach(ox, oy, 3, 2, pitch, 2, 4) == oracle_reach(ox, oy, 3, 2, pitch, 2, 4)
+                assert la_tiled_reach(ox, oy, 8, 8, pitch, 2, 4) == oracle_reach(ox, oy, 8, 8, pitch, 2, 4)
+                assert la_tiled_reach(ox, oy, 33, 33, pitch, 2, 4) == oracle_reach(ox, oy, 33, 33, pitch, 2, 4)
+                assert la_tiled_reach(ox, oy, 32, 17, pitch, 2, 4) == oracle_reach(ox, oy, 32, 17, pitch, 2, 4)
+            }
+        }
+    }
+}
+
+test "tile boundaries and multi-tile extents" {
+    for log_bytes in 0..5u32 {
+        for unit in [1u32, 2, 4, 8, 16] {
+            for offset in [0u32, 31] {
+                assert la_tiled_reach(offset, offset, 31, 31, 32, log_bytes, unit) == oracle_reach(offset, offset, 31, 31, 32, log_bytes, unit)
+                assert la_tiled_reach(offset, offset, 32, 32, 32, log_bytes, unit) == oracle_reach(offset, offset, 32, 32, 32, log_bytes, unit)
+                assert la_tiled_reach(offset, offset, 33, 33, 64, log_bytes, unit) == oracle_reach(offset, offset, 33, 33, 64, log_bytes, unit)
+                assert la_tiled_reach(offset, offset, 64, 64, 64, log_bytes, unit) == oracle_reach(offset, offset, 64, 64, 64, log_bytes, unit)
+                assert la_tiled_reach(offset, offset, 65, 65, 96, log_bytes, unit) == oracle_reach(offset, offset, 65, 65, 96, log_bytes, unit)
+                assert la_tiled_reach(offset, offset, 96, 32, 96, log_bytes, unit) == oracle_reach(offset, offset, 96, 32, 96, log_bytes, unit)
+                assert la_tiled_reach(offset, offset, 32, 96, 96, log_bytes, unit) == oracle_reach(offset, offset, 32, 96, 96, log_bytes, unit)
+            }
+        }
+    }
+}
+
+test "endian unit wider or narrower than the block" {
+    // Reach uses unit = max(SwapUnit(endian), bytes_per_block): a 1-byte
+    // block with an 8in32 fetch has unit 4, a 16-byte block unit 16.
+    assert la_tiled_reach(3, 5, 5, 3, 32, 0, 4) == oracle_reach(3, 5, 5, 3, 32, 0, 4)
+    assert la_tiled_reach(3, 5, 5, 3, 32, 0, 2) == oracle_reach(3, 5, 5, 3, 32, 0, 2)
+    assert la_tiled_reach(3, 5, 5, 3, 32, 1, 4) == oracle_reach(3, 5, 5, 3, 32, 1, 4)
+    assert la_tiled_reach(3, 5, 5, 3, 32, 4, 16) == oracle_reach(3, 5, 5, 3, 32, 4, 16)
+    assert la_tiled_reach(3, 5, 5, 3, 32, 4, 8) == oracle_reach(3, 5, 5, 3, 32, 4, 8)
+    // The alignment formula itself is defined for any power-of-two unit.
+    assert la_tiled_reach(3, 5, 5, 3, 32, 4, 1) == oracle_reach(3, 5, 5, 3, 32, 4, 1)
+    assert la_tiled_reach(3, 5, 5, 3, 32, 4, 2) == oracle_reach(3, 5, 5, 3, 32, 4, 2)
+    assert la_tiled_reach(0, 0, 33, 9, 32, 4, 1) == oracle_reach(0, 0, 33, 9, 32, 4, 1)
+    assert la_tiled_reach(0, 0, 33, 9, 32, 0, 16) == oracle_reach(0, 0, 33, 9, 32, 0, 16)
+}
+
+test "deterministic pseudo-random small textures" {
+    // 200 cases: offsets 0..=70, extents 1..=40, pitch 1..=96,
+    // every block size, every power-of-two unit. Parameters are derived
+    // from the case index (no overflowing LCG), and the oracle scans
+    // at most 40x40 blocks per case, so this stays fast.
+    let case: u32 = 0
+    while case < 200 {
+        let x = (case * 37 + 11) % 71
+        let y = (case * 53 + 7) % 71
+        let width = (case * 29 + 3) % 40 + 1
+        let height = (case * 41 + 5) % 40 + 1
+        let pitch = (case * 17 + 13) % 96 + 1
+        let log_bytes = case % 5
+        let unit = 1u32 << ((case / 5) % 5)
+        assert la_tiled_reach(x, y, width, height, pitch, log_bytes, unit) ==
+            oracle_reach(x, y, width, height, pitch, log_bytes, unit)
+        case += 1
+    }
+}

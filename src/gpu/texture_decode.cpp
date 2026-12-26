@@ -8,6 +8,9 @@
 // Copyright 2022 Ben Vanik and the Xenia authors, BSD-3-Clause.
 
 #include "texture_decode.h"
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -698,6 +701,15 @@ uint64_t Reach(const Source& s, uint32_t width_blocks, uint32_t height_blocks) {
     const uint32_t last = BlockOffset(s, s.offset_x + width_blocks - 1, s.offset_y + height_blocks - 1);
     return ((uint64_t(last) & ~uint64_t(unit - 1)) + unit);
   }
+#ifdef LARECOMP_BLOOD
+  // Small levels can cost less to scan than to enter the Blood runtime.
+  if (uint64_t(width_blocks) * height_blocks >= 16 && s.bytes_per_block <= 16 &&
+      (s.bytes_per_block & (s.bytes_per_block - 1)) == 0) {
+    const auto end = la_tiled_reach(s.offset_x, s.offset_y, width_blocks, height_blocks,
+                                    s.row_pitch_bytes / s.bytes_per_block, Log2(s.bytes_per_block), unit);
+    if (end) return end;
+  }
+#endif
   for (uint32_t y = 0; y < height_blocks; ++y) {
     for (uint32_t x = 0; x < width_blocks; ++x) {
       const uint64_t end =

@@ -1,0 +1,58 @@
+// Same bit placement as rex::xenos::GetTiledOffset2D. The pitch here is
+// already rounded up and expressed in 32-block tiles.
+priv fn tiled_address(x: u32, y: u32, tiles: u32, b: u32) -> u32 {
+    let tile = ((x >> 5) + (y >> 5) * tiles) << (b + 7)
+    let micro = ((x & 7) + ((y & 14) << 2)) << b
+    let offset = tile + ((micro >> 4) << 5) + (micro & 15) + ((y & 1) << 4)
+    let bank = ((x >> 3) + ((y & 8) >> 2)) & 3
+    ((offset >> 9) << 12) | ((y & 16) << 7) | ((offset & 448) << 2) | (bank << 6) | (offset & 63)
+}
+
+// Zero means empty or outside the supported range. The caller retains the
+// SDK scan for unusual layouts. No memory is read from the guest here.
+@export("la_tiled_reach")
+pub fn la_tiled_reach(x: u32, y: u32, width: u32, height: u32,
+                      pitch_blocks: u32, log_bytes: u32, unit: u32) -> u64 {
+    if x >= 8192 || y >= 8192 || width == 0 || height == 0 ||
+        width > 8192 - x || height > 8192 - y || pitch_blocks == 0 ||
+        pitch_blocks > 8192 || log_bytes > 4 || unit == 0 ||
+        unit > 16 || (unit & (unit - 1)) != 0 { return 0 }
+
+    let tiles = (pitch_blocks + 31) >> 5
+    let right = x + width
+    let bottom = y + height
+    // Adding 32 to either coordinate only increases the macro tile term.
+    // Keep the last representative of every residue, even for partial tiles.
+    let left = if width > 32 { right - 32 } else { x }
+    let top = if height > 32 { bottom - 32 } else { y }
+    let best: u32 = 0
+    let row = top
+    while row < bottom {
+        let next_row = std.num.min(bottom, (row | 7) + 1)
+        // Inside each aligned 8x8 group the bank bits are fixed. The micro
+        // address increases with x and with y at fixed parity. Check both
+        // parities because bit 4 comes from y, not from the micro address.
+        let col = left
+        while col < right {
+            let last = std.num.min(right - 1, col | 7)
+            best = std.num.max(best, tiled_address(last, next_row - 1, tiles, log_bytes))
+            if next_row - row > 1 {
+                best = std.num.max(best, tiled_address(last, next_row - 2, tiles, log_bytes))
+            }
+            col = last + 1
+        }
+        row = next_row
+    }
+    ((best / unit) + 1).to_u64() * unit.to_u64()
+}
+
+test "out-of-range inputs request the SDK fallback without wrapping" {
+    assert la_tiled_reach(8191, 0, 2, 32, 8192, 4, 16) == 0
+    assert la_tiled_reach(0, 8191, 32, 2, 8192, 4, 16) == 0
+    assert la_tiled_reach(0xffffffff, 0, 1, 1, 32, 0, 1) == 0
+    assert la_tiled_reach(0, 0, 32, 32, 8193, 0, 1) == 0
+    assert la_tiled_reach(0, 0, 32, 32, 0, 0, 1) == 0
+    assert la_tiled_reach(0, 0, 32, 32, 32, 5, 1) == 0
+    assert la_tiled_reach(0, 0, 32, 32, 32, 0, 0) == 0
+    assert la_tiled_reach(0, 0, 32, 32, 32, 0, 3) == 0
+}
