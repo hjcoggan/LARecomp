@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "modloader.h"
+#include "resource_read.h"
 #include "modsbrowser/local_mod_scan_rules.h"
 #include "modsbrowser/local_mod_switch_rules.h"
 #include "modsbrowser/local_remote_scan_rules.h"
@@ -796,6 +797,24 @@ void TestDeleteBlockedBackup(const fs::path& root) {
   CHECK(!fs::exists(pending));
 }
 
+void TestResourceRead(const fs::path& path) {
+  std::vector<uint8_t> expected(65537);
+  for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>(i);
+  CHECK(ReadModResource(path, expected.size()).empty());
+  {
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(expected.data()), expected.size());
+    CHECK(output.good());
+  }
+  CHECK(ReadModResource(path, expected.size()) == expected);
+  CHECK(ReadModResource(path, expected.size() - 1).empty());
+  CHECK(ReadModResource(path, expected.size() + 1).empty());
+  CHECK(ReadModResource(path, kMaxRawFileSize + 1).empty());
+  fs::resize_file(path, 0);
+  CHECK(ReadModResource(path, expected.size()).empty());
+  CHECK(ReadModResource(path, 0).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -826,6 +845,7 @@ int main() {
   TestDownloadAttemptIsolation(root / "separate-attempts");
   TestRestoreRecordSelection(root / "restore-selection");
   TestDeleteBlockedBackup(root / "delete-blocked-backup");
+  TestResourceRead(root / "resource.bin");
   fs::remove_all(root, ec);
   CHECK(!ec);
 
