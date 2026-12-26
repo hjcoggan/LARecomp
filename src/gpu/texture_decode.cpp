@@ -126,42 +126,80 @@ Rgb8 Endpoint(uint16_t c) {
   return Rgb8{(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)};
 }
 
+// Exact integer division by 3, 5, 7 over the full DXT interpolation domains
+// (matching blood/dxt_decode.blood):
+//   Div3: exact for x in [0, 2047] (DXT max 3 * 255 = 765)
+//   Div5: exact for x in [0, 2733] (DXT5 6-step max 5 * 255 = 1275)
+//   Div7: exact for x in [0, 5465] (DXT5 8-step max 7 * 255 = 1785)
+constexpr uint32_t Div3(uint32_t x) { return (x * 683u) >> 11; }
+constexpr uint32_t Div5(uint32_t x) { return (x * 1639u) >> 13; }
+constexpr uint32_t Div7(uint32_t x) { return (x * 2341u) >> 14; }
+
+// Builds the 4-entry RGBA8 palette for a DXT color block with only two
+// interpolated colors (zero per-texel divisions).
+template <bool kPunchthrough>
+inline void BuildColorPalette(const uint8_t* block, uint32_t alpha_mask, uint32_t pal[4]) {
+  const uint16_t c0 = LoadLe16(block);
+  const uint16_t c1 = LoadLe16(block + 2);
+  const Rgb8 e0 = Endpoint(c0), e1 = Endpoint(c1);
+  pal[0] = e0.r | (e0.g << 8) | (e0.b << 16) | alpha_mask;
+  pal[1] = e1.r | (e1.g << 8) | (e1.b << 16) | alpha_mask;
+  if constexpr (kPunchthrough) {
+    // Branchless selection avoids a 50% mispredict penalty when c0 <= c1 varies per block.
+    // 3-color mode: 00 = color0, 01 = color1, 10 = (color0 + color1) >> 1, 11 = transparent black
+    // (XeDXT1TransRowToRGBA8). 4-color mode: exact integer division by 3 (XeDXTOpaqueRowToRGB8).
+    const bool three_color = c0 <= c1;
+    const uint32_t r2 = three_color ? ((e0.r + e1.r) >> 1) : Div3(2u * e0.r + e1.r);
+    const uint32_t g2 = three_color ? ((e0.g + e1.g) >> 1) : Div3(2u * e0.g + e1.g);
+    const uint32_t b2 = three_color ? ((e0.b + e1.b) >> 1) : Div3(2u * e0.b + e1.b);
+    const uint32_t p3 = Div3(e0.r + 2u * e1.r) | (Div3(e0.g + 2u * e1.g) << 8) |
+                        (Div3(e0.b + 2u * e1.b) << 16) | alpha_mask;
+    pal[2] = r2 | (g2 << 8) | (b2 << 16) | alpha_mask;
+    pal[3] = three_color ? 0u : p3;
+    return;
+  }
+  // Weights of (color0, color1): 00 = 3:0, 01 = 0:3, 10 = 2:1, 11 = 1:2,
+  // exact integer division by 3 (XeDXTOpaqueRowToRGB8).
+  pal[2] = Div3(2u * e0.r + e1.r) | (Div3(2u * e0.g + e1.g) << 8) |
+           (Div3(2u * e0.b + e1.b) << 16) | alpha_mask;
+  pal[3] = Div3(e0.r + 2u * e1.r) | (Div3(e0.g + 2u * e1.g) << 8) |
+           (Div3(e0.b + 2u * e1.b) << 16) | alpha_mask;
+}
+
+// Builds the 8-entry A8 palette for a DXT4/5 interpolated alpha block with only
+// 6 interpolated values (zero per-texel divisions, branchless).
+inline void BuildAlphaPalette(const uint8_t* block, uint8_t apal[8]) {
+  const uint32_t a0 = block[0], a1 = block[1];
+  const bool eight = a0 > a1;
+  apal[0] = uint8_t(a0);
+  apal[1] = uint8_t(a1);
+  // 8-step (a0 > a1): Div7 with weights (6,1)..(1,6) (XeDXT58StepRowToA8).
+  // 6-step (a0 <= a1): Div5 with weights (4,1)..(1,4), 110 = 0, 111 = 255 (XeDXT56StepRowToA8).
+  const uint32_t base_w0 = eight ? 6u : 4u;
+  const uint32_t mul = eight ? 2341u : 1639u;
+  const uint32_t sh = eight ? 14u : 13u;
+  apal[2] = uint8_t((((base_w0 - 0u) * a0 + 1u * a1) * mul) >> sh);
+  apal[3] = uint8_t((((base_w0 - 1u) * a0 + 2u * a1) * mul) >> sh);
+  apal[4] = uint8_t((((base_w0 - 2u) * a0 + 3u * a1) * mul) >> sh);
+  apal[5] = uint8_t((((base_w0 - 3u) * a0 + 4u * a1) * mul) >> sh);
+  apal[6] = uint8_t(eight ? Div7(2u * a0 + 5u * a1) : 0u);
+  apal[7] = uint8_t(eight ? Div7(1u * a0 + 6u * a1) : 255u);
+}
+
 // 16 RGBA8 texels (row-major, R in the low byte) of a DXT color block (8
 // bytes, PC layout after the endian swap). `punchthrough`: the DXT1 rule that
 // color0 <= color1 selects three colors and transparent black; DXT3/DXT5 color
 // blocks are always four-color.
 void DecodeColorBlock(const uint8_t* block, bool punchthrough, uint32_t texels[16]) {
-  const uint16_t c0 = LoadLe16(block);
-  const uint16_t c1 = LoadLe16(block + 2);
+  uint32_t pal[4];
+  if (punchthrough) {
+    BuildColorPalette<true>(block, 0xFF000000u, pal);
+  } else {
+    BuildColorPalette<false>(block, 0xFF000000u, pal);
+  }
   const uint32_t codes = LoadLe32(block + 4);
-  const Rgb8 e0 = Endpoint(c0), e1 = Endpoint(c1);
-  const bool three_color = punchthrough && c0 <= c1;
   for (uint32_t i = 0; i < 16; ++i) {
-    const uint32_t code = (codes >> (2 * i)) & 3;
-    uint32_t r, g, b, a = 0xFF;
-    if (!three_color) {
-      // Weights of (color0, color1): 00 = 3:0, 01 = 0:3, 10 = 2:1, 11 = 1:2,
-      // integer division by 3 (XeDXTOpaqueRowToRGB8).
-      static constexpr uint32_t kW0[4] = {3, 0, 2, 1};
-      const uint32_t w0 = kW0[code], w1 = 3 - w0;
-      r = (w0 * e0.r + w1 * e1.r) / 3;
-      g = (w0 * e0.g + w1 * e1.g) / 3;
-      b = (w0 * e0.b + w1 * e1.b) / 3;
-    } else {
-      // 00 = color0, 01 = color1, 10 = (color0 + color1) >> 1, 11 = transparent
-      // black (XeDXT1TransRowToRGBA8).
-      switch (code) {
-        case 0: r = e0.r; g = e0.g; b = e0.b; break;
-        case 1: r = e1.r; g = e1.g; b = e1.b; break;
-        case 2:
-          r = (e0.r + e1.r) >> 1;
-          g = (e0.g + e1.g) >> 1;
-          b = (e0.b + e1.b) >> 1;
-          break;
-        default: r = g = b = 0; a = 0; break;
-      }
-    }
-    texels[i] = r | g << 8 | b << 16 | a << 24;
+    texels[i] = pal[(codes >> (2 * i)) & 3u];
   }
 }
 
@@ -177,28 +215,261 @@ void ApplyExplicitAlpha(const uint8_t* block, uint32_t texels[16]) {
 // division by 7; otherwise 6 steps by 5, with 110 = 0 and 111 = 255
 // (XeDXT58StepRowToA8, XeDXT56StepRowToA8).
 void ApplyInterpolatedAlpha(const uint8_t* block, uint32_t texels[16]) {
-  const uint32_t a0 = block[0], a1 = block[1];
-  uint64_t codes = 0;
-  for (uint32_t i = 0; i < 6; ++i) {
-    codes |= uint64_t(block[2 + i]) << (8 * i);
-  }
+  uint8_t apal[8];
+  BuildAlphaPalette(block, apal);
+  const uint64_t codes = uint64_t(LoadLe32(block + 2)) | (uint64_t(LoadLe16(block + 6)) << 32);
   for (uint32_t i = 0; i < 16; ++i) {
-    const uint32_t code = uint32_t(codes >> (3 * i)) & 7;
-    uint32_t a;
-    if (code == 0) {
-      a = a0;
-    } else if (code == 1) {
-      a = a1;
-    } else if (a0 > a1) {
-      const uint32_t w1 = code - 1, w0 = 7 - w1;
-      a = (w0 * a0 + w1 * a1) / 7;
-    } else if (code < 6) {
-      const uint32_t w1 = code - 1, w0 = 5 - w1;
-      a = (w0 * a0 + w1 * a1) / 5;
-    } else {
-      a = code == 6 ? 0 : 255;
-    }
+    const uint32_t a = apal[(codes >> (3 * i)) & 7u];
     texels[i] = (texels[i] & 0x00FFFFFFu) | (a << 24);
+  }
+}
+
+#if defined(__aarch64__)
+// 256-entry row shuffle LUT for vqtbl1q_u8: maps a row's 4 packed 2-bit color
+// codes (one byte) to the 16 byte indices selecting RGBA8 texels from a 4-color
+// palette held in one uint8x16_t.
+struct alignas(16) DxtRowLut {
+  uint8_t idx[256][16];
+};
+constexpr DxtRowLut MakeDxtRowLut() {
+  DxtRowLut t{};
+  for (uint32_t row = 0; row < 256; ++row) {
+    for (uint32_t tx = 0; tx < 4; ++tx) {
+      const uint8_t base = uint8_t(((row >> (2 * tx)) & 3u) * 4u);
+      t.idx[row][tx * 4 + 0] = base + 0;
+      t.idx[row][tx * 4 + 1] = base + 1;
+      t.idx[row][tx * 4 + 2] = base + 2;
+      t.idx[row][tx * 4 + 3] = base + 3;
+    }
+  }
+  return t;
+}
+inline constexpr DxtRowLut kDxtRowLut = MakeDxtRowLut();
+
+// 64-entry LUT mapping two 3-bit DXT5 alpha codes to an 8-byte vqtbl1q_u8
+// index mask that places the two alpha bytes at offsets 3 and 7 and zeros RGB
+// lanes (0xFF is out of range for vqtbl1q_u8).
+struct alignas(16) Dxt5AlphaPairLut {
+  uint64_t idx[64];
+};
+constexpr Dxt5AlphaPairLut MakeDxt5AlphaPairLut() {
+  Dxt5AlphaPairLut t{};
+  for (uint32_t p = 0; p < 64; ++p) {
+    const uint64_t a0 = p & 7u;
+    const uint64_t a1 = (p >> 3) & 7u;
+    t.idx[p] = 0x00FFFFFF00FFFFFFull | (a0 << 24) | (a1 << 56);
+  }
+  return t;
+}
+inline constexpr Dxt5AlphaPairLut kDxt5AlphaPairLut = MakeDxt5AlphaPairLut();
+
+// 256-entry LUT mapping one DXT3 alpha byte (two 4-bit nibbles) to two RGBA8
+// alpha-only texels (a4 * 17 in bytes 3 and 7).
+struct alignas(16) Dxt3AlphaPairLut {
+  uint64_t alpha[256];
+};
+constexpr Dxt3AlphaPairLut MakeDxt3AlphaPairLut() {
+  Dxt3AlphaPairLut t{};
+  for (uint32_t b = 0; b < 256; ++b) {
+    const uint64_t a0 = (b & 0xFu) * 17u;
+    const uint64_t a1 = (b >> 4) * 17u;
+    t.alpha[b] = (a0 << 24) | (a1 << 56);
+  }
+  return t;
+}
+inline constexpr Dxt3AlphaPairLut kDxt3AlphaPairLut = MakeDxt3AlphaPairLut();
+
+// Builds a 4-entry RGBA8 palette directly in a NEON uint8x16_t with zero branches
+// and zero GPR<->NEON ping-pong. Uses sqdmulh.8h (vqdmulhq_n_s16) with multiplier
+// 10923, which computes exact floor(x / 3) for all x in [0, 765].
+template <bool kPunchthrough>
+inline uint8x16_t BuildColorPaletteNeon(const uint8_t* block, int16_t alpha_val) {
+  const uint16_t c0 = LoadLe16(block);
+  const uint16_t c1 = LoadLe16(block + 2);
+  const uint32_t r0 = (c0 >> 11) & 31u, g0 = (c0 >> 5) & 63u, b0 = c0 & 31u;
+  const uint32_t r1 = (c1 >> 11) & 31u, g1 = (c1 >> 5) & 63u, b1 = c1 & 31u;
+  const int16x4_t e0 = {int16_t((r0 << 3) | (r0 >> 2)), int16_t((g0 << 2) | (g0 >> 4)),
+                        int16_t((b0 << 3) | (b0 >> 2)), alpha_val};
+  const int16x4_t e1 = {int16_t((r1 << 3) | (r1 >> 2)), int16_t((g1 << 2) | (g1 >> 4)),
+                        int16_t((b1 << 3) | (b1 >> 2)), alpha_val};
+  const int16x8_t e01 = vcombine_s16(e0, e1);
+  const int16x8_t e10 = vcombine_s16(e1, e0);
+  // Low 4 lanes: 2*e0 + e1; high 4 lanes: e0 + 2*e1. Alpha lane stays alpha_val (0 or 255).
+  const int16x8_t sum3 = vaddq_s16(vaddq_s16(e01, e01), e10);
+  int16x8_t p23 = vqdmulhq_n_s16(sum3, 10923);
+  if constexpr (kPunchthrough) {
+    const uint16x8_t three_mask = vdupq_n_u16(c0 <= c1 ? 0xFFFFu : 0u);
+    const int16x4_t mid = vshrn_n_s32(vaddl_s16(e0, e1), 1);
+    const int16x8_t p23_3 = vcombine_s16(mid, vdup_n_s16(0));
+    p23 = vbslq_s16(three_mask, p23_3, p23);
+  }
+  return vcombine_u8(vmovn_u16(vreinterpretq_u16_s16(e01)), vmovn_u16(vreinterpretq_u16_s16(p23)));
+}
+
+// Builds the 8-entry DXT5 A8 palette in the low 8 bytes of a NEON uint8x16_t
+// (upper 8 bytes zeroed) with zero branches using sqdmulh.8h:
+//   8-step (a0 > a1): exact floor(x / 7) via 4682 on x in [0, 1785].
+//   6-step (a0 <= a1): exact floor(x / 5) via 6554 on x in [0, 1275], with
+//                      lane 6 = 0 and lane 7 = 5 * 255 = 1275 -> 255.
+inline uint8x16_t BuildAlphaPaletteNeon(const uint8_t* block) {
+  static constexpr int16_t kW0_8[8] = {7, 0, 6, 5, 4, 3, 2, 1};
+  static constexpr int16_t kW1_8[8] = {0, 7, 1, 2, 3, 4, 5, 6};
+  static constexpr int16_t kW0_6[8] = {5, 0, 4, 3, 2, 1, 0, 0};
+  static constexpr int16_t kW1_6[8] = {0, 5, 1, 2, 3, 4, 0, 0};
+  static constexpr int16_t kBias6[8] = {0, 0, 0, 0, 0, 0, 0, 1275};
+  const int16_t a0 = int16_t(block[0]);
+  const int16_t a1 = int16_t(block[1]);
+  const uint16x8_t m8 = vdupq_n_u16(a0 > a1 ? 0xFFFFu : 0u);
+  const int16x8_t w0 = vbslq_s16(m8, vld1q_s16(kW0_8), vld1q_s16(kW0_6));
+  const int16x8_t w1 = vbslq_s16(m8, vld1q_s16(kW1_8), vld1q_s16(kW1_6));
+  const int16x8_t bias = vbicq_s16(vld1q_s16(kBias6), vreinterpretq_s16_u16(m8));
+  const int16x8_t mul = vbslq_s16(m8, vdupq_n_s16(4682), vdupq_n_s16(6554));
+  const int16x8_t sum = vaddq_s16(vmlaq_n_s16(vmulq_n_s16(w0, a0), w1, a1), bias);
+  const int16x8_t res = vqdmulhq_s16(sum, mul);
+  return vcombine_u8(vmovn_u16(vreinterpretq_u16_s16(res)), vdup_n_u8(0));
+}
+
+template <format::TextureDecompress kFmt>
+void DecodeDxtInteriorNeon(const uint8_t* src_base, uint32_t src_pitch, uint32_t full_bx,
+                           uint32_t full_by, uint8_t* out, uint32_t out_pitch) {
+  constexpr uint32_t kBpb = (kFmt == format::TextureDecompress::kDXT1) ? 8u : 16u;
+  for (uint32_t by = 0; by < full_by; ++by) {
+    const uint8_t* block = src_base + size_t(by) * src_pitch;
+    uint8_t* d0 = out + uint64_t(by * 4) * out_pitch;
+    uint8_t* d1 = d0 + out_pitch;
+    uint8_t* d2 = d1 + out_pitch;
+    uint8_t* d3 = d2 + out_pitch;
+    for (uint32_t bx = 0; bx < full_bx; ++bx, block += kBpb, d0 += 16, d1 += 16, d2 += 16, d3 += 16) {
+      if constexpr (kFmt == format::TextureDecompress::kDXT1) {
+        const uint8x16_t pal_v = BuildColorPaletteNeon<true>(block, 0xFF);
+        vst1q_u8(d0, vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[4]])));
+        vst1q_u8(d1, vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[5]])));
+        vst1q_u8(d2, vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[6]])));
+        vst1q_u8(d3, vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[7]])));
+      } else if constexpr (kFmt == format::TextureDecompress::kDXT2_3) {
+        const uint8x16_t pal_v = BuildColorPaletteNeon<false>(block + 8, 0);
+        const uint8x16_t r0 = vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[12]]));
+        const uint8x16_t r1 = vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[13]]));
+        const uint8x16_t r2 = vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[14]]));
+        const uint8x16_t r3 = vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[15]]));
+        vst1q_u8(d0, vorrq_u8(r0, vreinterpretq_u8_u64(vcombine_u64(
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[0]]),
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[1]])))));
+        vst1q_u8(d1, vorrq_u8(r1, vreinterpretq_u8_u64(vcombine_u64(
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[2]]),
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[3]])))));
+        vst1q_u8(d2, vorrq_u8(r2, vreinterpretq_u8_u64(vcombine_u64(
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[4]]),
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[5]])))));
+        vst1q_u8(d3, vorrq_u8(r3, vreinterpretq_u8_u64(vcombine_u64(
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[6]]),
+                                     vld1_u64(&kDxt3AlphaPairLut.alpha[block[7]])))));
+      } else {
+        const uint8x16_t apal_v = BuildAlphaPaletteNeon(block);
+        const uint64_t acodes =
+            uint64_t(LoadLe32(block + 2)) | (uint64_t(LoadLe16(block + 6)) << 32);
+        const uint8x16_t pal_v = BuildColorPaletteNeon<false>(block + 8, 0);
+        const auto emit = [&](uint8_t* dst, uint32_t ty) {
+          const uint8x16_t rgb = vqtbl1q_u8(pal_v, vld1q_u8(kDxtRowLut.idx[block[12 + ty]]));
+          const uint32_t rb = uint32_t(acodes >> (12 * ty)) & 0xFFFu;
+          const uint8x16_t aidx = vreinterpretq_u8_u64(
+              vcombine_u64(vld1_u64(&kDxt5AlphaPairLut.idx[rb & 63u]),
+                           vld1_u64(&kDxt5AlphaPairLut.idx[rb >> 6])));
+          vst1q_u8(dst, vorrq_u8(rgb, vqtbl1q_u8(apal_v, aidx)));
+        };
+        emit(d0, 0);
+        emit(d1, 1);
+        emit(d2, 2);
+        emit(d3, 3);
+      }
+    }
+  }
+}
+#endif
+
+template <format::TextureDecompress kFmt>
+inline void DecodeDxtBlockScalar(const uint8_t* block, uint32_t texels[16]) {
+  if constexpr (kFmt == format::TextureDecompress::kDXT1) {
+    DecodeColorBlock(block, /*punchthrough=*/true, texels);
+  } else if constexpr (kFmt == format::TextureDecompress::kDXT2_3) {
+    DecodeColorBlock(block + 8, false, texels);
+    ApplyExplicitAlpha(block, texels);
+  } else {
+    DecodeColorBlock(block + 8, false, texels);
+    ApplyInterpolatedAlpha(block, texels);
+  }
+}
+
+template <format::TextureDecompress kFmt>
+void DecodeDxtImage(const uint8_t* src_base, uint32_t src_pitch, uint32_t width_blocks,
+                    uint32_t height_blocks, uint32_t width, uint32_t height, uint8_t* out,
+                    uint32_t out_pitch, bool simd) {
+  constexpr uint32_t kBpb = (kFmt == format::TextureDecompress::kDXT1) ? 8u : 16u;
+  const uint32_t full_bx = std::min(width_blocks, width >> 2);
+  const uint32_t full_by = std::min(height_blocks, height >> 2);
+  uint32_t texels[16];
+
+#if defined(__aarch64__)
+  if (simd) {
+    DecodeDxtInteriorNeon<kFmt>(src_base, src_pitch, full_bx, full_by, out, out_pitch);
+  } else
+#endif
+  {
+    (void)simd;
+    for (uint32_t by = 0; by < full_by; ++by) {
+      const uint8_t* block = src_base + size_t(by) * src_pitch;
+      uint8_t* d0 = out + uint64_t(by * 4) * out_pitch;
+      uint8_t* d1 = d0 + out_pitch;
+      uint8_t* d2 = d1 + out_pitch;
+      uint8_t* d3 = d2 + out_pitch;
+      for (uint32_t bx = 0; bx < full_bx;
+           ++bx, block += kBpb, d0 += 16, d1 += 16, d2 += 16, d3 += 16) {
+        DecodeDxtBlockScalar<kFmt>(block, texels);
+        std::memcpy(d0, &texels[0], 16);
+        std::memcpy(d1, &texels[4], 16);
+        std::memcpy(d2, &texels[8], 16);
+        std::memcpy(d3, &texels[12], 16);
+      }
+    }
+  }
+
+  // Right-edge partial blocks for interior block rows (all 4 texel rows valid).
+  if (full_bx < width_blocks) {
+    for (uint32_t by = 0; by < full_by; ++by) {
+      const uint8_t* row_src = src_base + size_t(by) * src_pitch;
+      for (uint32_t bx = full_bx; bx < width_blocks; ++bx) {
+        const uint32_t x0 = bx * 4;
+        if (x0 >= width) {
+          break;
+        }
+        DecodeDxtBlockScalar<kFmt>(row_src + size_t(bx) * kBpb, texels);
+        const uint32_t cols = std::min(4u, width - x0);
+        for (uint32_t ty = 0; ty < 4; ++ty) {
+          std::memcpy(out + uint64_t(by * 4 + ty) * out_pitch + x0 * 4, &texels[ty * 4], cols * 4);
+        }
+      }
+    }
+  }
+
+  // Bottom-edge partial block rows.
+  for (uint32_t by = full_by; by < height_blocks; ++by) {
+    const uint32_t y0 = by * 4;
+    if (y0 >= height) {
+      break;
+    }
+    const uint32_t rows = std::min(4u, height - y0);
+    const uint8_t* row_src = src_base + size_t(by) * src_pitch;
+    for (uint32_t bx = 0; bx < width_blocks; ++bx) {
+      const uint32_t x0 = bx * 4;
+      if (x0 >= width) {
+        break;
+      }
+      DecodeDxtBlockScalar<kFmt>(row_src + size_t(bx) * kBpb, texels);
+      const uint32_t cols = std::min(4u, width - x0);
+      for (uint32_t ty = 0; ty < rows; ++ty) {
+        std::memcpy(out + uint64_t(y0 + ty) * out_pitch + x0 * 4, &texels[ty * 4], cols * 4);
+      }
+    }
   }
 }
 
@@ -840,52 +1111,53 @@ bool Decode(const Request& r, uint8_t* out, uint32_t out_pitch) {
     g_fast_decodes.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
-  // Decompression: the guest blocks go to a row buffer first (untiled, swapped), then each is
-  // expanded as the reference does.
+  // Decompression: when the source is already linear and unswapped, decode directly from guest
+  // memory (skipping the intermediate `raw` copy); otherwise untile/unswap into `raw` first.
   const bool dxt1 = r.decompress == format::TextureDecompress::kDXT1;
   if ((dxt1 && bpb != 8) || (!dxt1 && bpb != 16)) {
     return Fallback(r, out, out_pitch);
   }
-  thread_local std::vector<uint8_t> raw;
-  const uint32_t raw_pitch = r.width_blocks * bpb;
-  raw.resize(size_t(raw_pitch) * r.height_blocks);
-  if (!CopyBlocks(s, r.width_blocks, r.height_blocks, raw.data(), raw_pitch)) {
-    return Fallback(r, out, out_pitch);
-  }
-  uint32_t texels[16];
-  for (uint32_t by = 0; by < r.height_blocks; ++by) {
-    for (uint32_t bx = 0; bx < r.width_blocks; ++bx) {
-      const uint8_t* block = raw.data() + size_t(by) * raw_pitch + size_t(bx) * bpb;
-      switch (r.decompress) {
-        case format::TextureDecompress::kDXT1:
-          DecodeColorBlock(block, /*punchthrough=*/true, texels);
-          break;
-        case format::TextureDecompress::kDXT2_3:
-          DecodeColorBlock(block + 8, false, texels);
-          ApplyExplicitAlpha(block, texels);
-          break;
-        case format::TextureDecompress::kDXT4_5:
-          DecodeColorBlock(block + 8, false, texels);
-          ApplyInterpolatedAlpha(block, texels);
-          break;
-        case format::TextureDecompress::kNone:
-          break;
-      }
-      for (uint32_t ty = 0; ty < 4; ++ty) {
-        const uint32_t y = by * 4 + ty;
-        if (y >= r.height) {
-          break;
-        }
-        uint8_t* row = out + uint64_t(y) * out_pitch;
-        for (uint32_t tx = 0; tx < 4; ++tx) {
-          const uint32_t x = bx * 4 + tx;
-          if (x >= r.width) {
-            break;
-          }
-          std::memcpy(row + x * 4, &texels[ty * 4 + tx], 4);
-        }
-      }
+  const uint8_t* src_base = nullptr;
+  uint32_t src_pitch = 0;
+  if (!s.tiled && ModeOf(s.endian) == kSwapNone) {
+    if (s.data == nullptr || s.row_pitch_bytes % bpb != 0) {
+      return Fallback(r, out, out_pitch);
     }
+    const uint64_t end = uint64_t(s.offset_y + r.height_blocks - 1) * s.row_pitch_bytes +
+                         uint64_t(s.offset_x + r.width_blocks) * bpb;
+    if (AlignUp64(end, SwapUnit(s.endian)) > s.readable) {
+      return Fallback(r, out, out_pitch);
+    }
+    src_base = s.data + uint64_t(s.offset_y) * s.row_pitch_bytes + uint64_t(s.offset_x) * bpb;
+    src_pitch = s.row_pitch_bytes;
+  } else {
+    thread_local std::vector<uint8_t> raw;
+    src_pitch = r.width_blocks * bpb;
+    raw.resize(size_t(src_pitch) * r.height_blocks);
+    if (!CopyBlocks(s, r.width_blocks, r.height_blocks, raw.data(), src_pitch)) {
+      return Fallback(r, out, out_pitch);
+    }
+    src_base = raw.data();
+  }
+  const bool simd = g_simd.load(std::memory_order_relaxed);
+  switch (r.decompress) {
+    case format::TextureDecompress::kDXT1:
+      DecodeDxtImage<format::TextureDecompress::kDXT1>(
+          src_base, src_pitch, r.width_blocks, r.height_blocks, r.width, r.height, out, out_pitch,
+          simd);
+      break;
+    case format::TextureDecompress::kDXT2_3:
+      DecodeDxtImage<format::TextureDecompress::kDXT2_3>(
+          src_base, src_pitch, r.width_blocks, r.height_blocks, r.width, r.height, out, out_pitch,
+          simd);
+      break;
+    case format::TextureDecompress::kDXT4_5:
+      DecodeDxtImage<format::TextureDecompress::kDXT4_5>(
+          src_base, src_pitch, r.width_blocks, r.height_blocks, r.width, r.height, out, out_pitch,
+          simd);
+      break;
+    case format::TextureDecompress::kNone:
+      break;
   }
   g_fast_decodes.fetch_add(1, std::memory_order_relaxed);
   return true;

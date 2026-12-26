@@ -1,0 +1,221 @@
+/// Pure block-level DXT1/DXT3/DXT5 palette builders and exact multiply-shift
+/// dividers for the Xenos/Xenia DXT decompression arithmetic
+/// (`src/gpu/texture_decode.cpp`).
+///
+/// Mirrors the arithmetic in `DecodeColorBlock`, `ApplyExplicitAlpha` and
+/// `ApplyInterpolatedAlpha` without per-texel division. Zero capabilities.
+namespace dxt_decode
+
+/// Exact floor(x / 3) for x in 0..=2047 (covers DXT max 3 * 255 = 765).
+pub fn div3(x: u32) -> u32 {
+    (x * 683) >> 11
+}
+
+/// Exact floor(x / 5) for x in 0..=2733 (covers DXT5 6-step max 5 * 255 = 1275).
+pub fn div5(x: u32) -> u32 {
+    (x * 1639) >> 13
+}
+
+/// Exact floor(x / 7) for x in 0..=5465 (covers DXT5 8-step max 7 * 255 = 1785).
+pub fn div7(x: u32) -> u32 {
+    (x * 2341) >> 14
+}
+
+/// Expands a 5:6:5 endpoint color to 8-bit RGB using bit replication.
+pub fn endpoint_rgb(c: u16) -> (u32, u32, u32) {
+    let v = c.to_u32()
+    let r5 = (v >> 11) & 31
+    let g6 = (v >> 5) & 63
+    let b5 = v & 31
+    ((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2))
+}
+
+priv fn pack_rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+/// Builds the 4-entry RGBA8 palette (R in the low byte) for a DXT color block.
+/// When `punchthrough` is true (DXT1) and `c0 <= c1`, entry 2 is the midpoint
+/// and entry 3 is transparent black (0x00000000). Otherwise all four entries
+/// are opaque and entries 2 and 3 use exact integer division by 3.
+pub fn color_palette(c0: u16, c1: u16, punchthrough: bool) -> [u32; 4] {
+    let (r0, g0, b0) = endpoint_rgb(c0)
+    let (r1, g1, b1) = endpoint_rgb(c1)
+    let p0 = pack_rgba(r0, g0, b0, 0xFF)
+    let p1 = pack_rgba(r1, g1, b1, 0xFF)
+    if punchthrough && c0 <= c1 {
+        let p2 = pack_rgba((r0 + r1) >> 1, (g0 + g1) >> 1, (b0 + b1) >> 1, 0xFF)
+        [p0, p1, p2, 0]
+    } else {
+        let p2 = pack_rgba(div3(2 * r0 + r1), div3(2 * g0 + g1), div3(2 * b0 + b1), 0xFF)
+        let p3 = pack_rgba(div3(r0 + 2 * r1), div3(g0 + 2 * g1), div3(b0 + 2 * b1), 0xFF)
+        [p0, p1, p2, p3]
+    }
+}
+
+/// Builds the 8-entry A8 palette for a DXT4/5 interpolated alpha block.
+/// When `a0 > a1`, entries 2..=7 are 8-step interpolated via exact div7.
+/// Otherwise entries 2..=5 are 6-step interpolated via exact div5, with
+/// entry 6 = 0 and entry 7 = 255.
+pub fn alpha_palette(a0: u8, a1: u8) -> [u8; 8] {
+    let e0 = a0.to_u32()
+    let e1 = a1.to_u32()
+    if a0 > a1 {
+        [
+            a0,
+            a1,
+            div7(6 * e0 + e1).to_u8(),
+            div7(5 * e0 + 2 * e1).to_u8(),
+            div7(4 * e0 + 3 * e1).to_u8(),
+            div7(3 * e0 + 4 * e1).to_u8(),
+            div7(2 * e0 + 5 * e1).to_u8(),
+            div7(e0 + 6 * e1).to_u8(),
+        ]
+    } else {
+        [
+            a0,
+            a1,
+            div5(4 * e0 + e1).to_u8(),
+            div5(3 * e0 + 2 * e1).to_u8(),
+            div5(2 * e0 + 3 * e1).to_u8(),
+            div5(e0 + 4 * e1).to_u8(),
+            0,
+            255,
+        ]
+    }
+}
+
+/// Expands a 4-bit DXT2/3 explicit alpha nibble to 8 bits (a4 * 17).
+pub fn explicit_alpha_byte(a4: u8) -> u8 {
+    let n = a4 & 0x0F
+    (n << 4) | n
+}
+
+test "div3 matches integer division over 0..=2047" {
+    let x: u32 = 0
+    while x <= 2047 {
+        assert div3(x) == x / 3
+        x += 1
+    }
+}
+
+test "div5 matches integer division over 0..=2733" {
+    let x: u32 = 0
+    while x <= 2733 {
+        assert div5(x) == x / 5
+        x += 1
+    }
+}
+
+test "div7 matches integer division over 0..=5465" {
+    let x: u32 = 0
+    while x <= 5465 {
+        assert div7(x) == x / 7
+        x += 1
+    }
+}
+
+test "color_palette matches reference over all 5-bit and 6-bit channel pairs" {
+    let r0: u32 = 0
+    while r0 < 32 {
+        let e0 = (r0 << 3) | (r0 >> 2)
+        let r1: u32 = 0
+        while r1 < 32 {
+            let e1 = (r1 << 3) | (r1 >> 2)
+            let c0 = (r0 << 11).to_u16()
+            let c1 = (r1 << 11).to_u16()
+            let p_opaque = color_palette(c0, c1, false)
+            assert (p_opaque[0] & 0xFF) == e0
+            assert (p_opaque[1] & 0xFF) == e1
+            assert (p_opaque[2] & 0xFF) == (2 * e0 + e1) / 3
+            assert (p_opaque[3] & 0xFF) == (e0 + 2 * e1) / 3
+            assert (p_opaque[2] >> 24) == 0xFF
+            assert (p_opaque[3] >> 24) == 0xFF
+
+            let p_dxt1 = color_palette(c0, c1, true)
+            if c0 <= c1 {
+                assert (p_dxt1[2] & 0xFF) == ((e0 + e1) >> 1)
+                assert p_dxt1[3] == 0
+            } else {
+                assert p_dxt1[2] == p_opaque[2]
+                assert p_dxt1[3] == p_opaque[3]
+            }
+            r1 += 1
+        }
+        r0 += 1
+    }
+
+    let g0: u32 = 0
+    while g0 < 64 {
+        let e0 = (g0 << 2) | (g0 >> 4)
+        let g1: u32 = 0
+        while g1 < 64 {
+            let e1 = (g1 << 2) | (g1 >> 4)
+            let c0 = (g0 << 5).to_u16()
+            let c1 = (g1 << 5).to_u16()
+            let p_opaque = color_palette(c0, c1, false)
+            assert ((p_opaque[0] >> 8) & 0xFF) == e0
+            assert ((p_opaque[1] >> 8) & 0xFF) == e1
+            assert ((p_opaque[2] >> 8) & 0xFF) == (2 * e0 + e1) / 3
+            assert ((p_opaque[3] >> 8) & 0xFF) == (e0 + 2 * e1) / 3
+            g1 += 1
+        }
+        g0 += 1
+    }
+}
+
+test "color_palette handles DXT1 edge cases and DXT3/5 c0 <= c1" {
+    let eq = color_palette(0x1234, 0x1234, true)
+    assert eq[0] == eq[1]
+    assert eq[2] == eq[0]
+    assert eq[3] == 0
+
+    let lt = color_palette(0x0000, 0xFFFF, true)
+    assert lt[0] == 0xFF000000
+    assert lt[1] == 0xFFFFFFFF
+    assert lt[2] == 0xFF7F7F7F
+    assert lt[3] == 0x00000000
+
+    let dxt5_lt = color_palette(0x0000, 0xFFFF, false)
+    assert dxt5_lt[0] == 0xFF000000
+    assert dxt5_lt[1] == 0xFFFFFFFF
+    assert dxt5_lt[2] == 0xFF555555
+    assert dxt5_lt[3] == 0xFFAAAAAA
+}
+
+test "alpha_palette matches reference over all 65536 (a0, a1) pairs" {
+    let a0: u32 = 0
+    while a0 < 256 {
+        let a1: u32 = 0
+        while a1 < 256 {
+            let p = alpha_palette(a0.to_u8(), a1.to_u8())
+            assert p[0] == a0.to_u8()
+            assert p[1] == a1.to_u8()
+            if a0 > a1 {
+                assert p[2] == ((6 * a0 + a1) / 7).to_u8()
+                assert p[3] == ((5 * a0 + 2 * a1) / 7).to_u8()
+                assert p[4] == ((4 * a0 + 3 * a1) / 7).to_u8()
+                assert p[5] == ((3 * a0 + 4 * a1) / 7).to_u8()
+                assert p[6] == ((2 * a0 + 5 * a1) / 7).to_u8()
+                assert p[7] == ((a0 + 6 * a1) / 7).to_u8()
+            } else {
+                assert p[2] == ((4 * a0 + a1) / 5).to_u8()
+                assert p[3] == ((3 * a0 + 2 * a1) / 5).to_u8()
+                assert p[4] == ((2 * a0 + 3 * a1) / 5).to_u8()
+                assert p[5] == ((a0 + 4 * a1) / 5).to_u8()
+                assert p[6] == 0
+                assert p[7] == 255
+            }
+            a1 += 1
+        }
+        a0 += 1
+    }
+}
+
+test "explicit_alpha_byte matches a4 * 17 over 0..=15" {
+    let a4: u8 = 0
+    while a4 < 16 {
+        assert explicit_alpha_byte(a4) == a4 * 17
+        a4 += 1
+    }
+}
