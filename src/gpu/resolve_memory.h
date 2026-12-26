@@ -110,6 +110,8 @@ class ResolveMemory {
   static constexpr uint32_t kPageShift = 12;
   static constexpr uint32_t kPageBytes = 1u << kPageShift;
   static constexpr uint32_t kPageCount = kChunkCount << (kChunkShift - kPageShift);
+  static constexpr uint32_t kL1Words = kPageCount / 64;  // 2048 (16 KiB)
+  static constexpr uint32_t kL2Words = kL1Words / 64;    // 32 (256 B)
   static constexpr uint32_t kPagesPerChunk = 1u << (kChunkShift - kPageShift);
   static constexpr uint32_t kNoChunk = 0xFFFFFFFFu;
   static constexpr uint32_t kInitialPoolChunks = 640;  // 40 MiB
@@ -446,9 +448,14 @@ class ResolveMemory {
   // vertex copy, a lock): counted with the encodes it needed.
   void FlushFor(plume::RenderCommandList* list, FlushReason reason, const PageSpan* spans,
                 size_t count);
-  std::vector<uint8_t> chosen_;         // Choose's marks, by waiting encode
-  std::vector<PageSpan> choose_spans_;  // Choose's scratch: the chosen ones' pages
-  std::vector<PageSpan> upload_spans_;  // a colour encode's uploaded pages, as runs
+  std::vector<uint8_t> chosen_;  // Choose's marks, by waiting encode
+  // Choose's scratch: two-level bitset of the chosen ones' pages.
+  std::array<uint64_t, kL1Words> choose_l1_{};
+  std::array<uint64_t, kL2Words> choose_l2_{};
+  std::array<uint32_t, kL1Words> choose_touched_{};
+  uint32_t choose_touched_count_ = 0;
+  std::vector<PageSpan> choose_overflow_;  // spans extending past kPageCount - 1
+  std::vector<PageSpan> upload_spans_;     // a colour encode's uploaded pages, as runs
   // Pages a lock that waited for the GPU read back besides its own (WriteBack's
   // read_ahead), as the pool held them. The entry is good while the page's
   // sequence is the one it was read at: every write into a page (resolve,
@@ -489,7 +496,12 @@ class ResolveMemory {
   std::unique_ptr<plume::RenderCommandFence> readback_fence_;
   std::unique_ptr<plume::RenderBuffer> readback_buffer_;
   uint64_t readback_bytes_ = 0;
-  std::vector<std::pair<uint32_t, uint32_t>> wave_;  // page ranges of the current wave
+  // Current wave's two-level bitset of written page ranges.
+  std::array<uint64_t, kL1Words> wave_l1_{};
+  std::array<uint64_t, kL2Words> wave_l2_{};
+  std::array<uint32_t, kL1Words> wave_touched_{};
+  uint32_t wave_touched_count_ = 0;
+  std::vector<PageSpan> wave_overflow_;  // spans extending past kPageCount - 1
 
   Device* device_ = nullptr;
   FrameRing* frames_ = nullptr;
@@ -549,6 +561,9 @@ class ResolveMemory {
 
   std::vector<uint32_t> chunk_slot_;   // by chunk: its place in the pool, or kNoChunk
   std::vector<uint8_t> page_flags_;    // by page: PageFlag
+  // Two-level L1/L2 page summary bitset mirroring kNewer in page_flags_.
+  std::array<uint64_t, kL1Words> newer_l1_{};
+  std::array<uint64_t, kL2Words> newer_l2_{};
   std::vector<uint64_t> page_sequence_;  // by page: the sequence of its last write
   // By page: the xenos TextureFormat of the resolve that wrote it last (0xFF:
   // none since the CPU's), and which destination and in which frame, for the

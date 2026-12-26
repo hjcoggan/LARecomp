@@ -1,5 +1,5 @@
 Package {
     name: "larecomp"
     caps: []
-    ffi: Ffi { symbols: ["la_compact_remap", "la_barrier_table", "la_tiled_reach"] }
+    ffi: Ffi { symbols: ["la_compact_remap", "la_barrier_table", "la_tiled_reach", "la_bitset_any", "la_bitset_set", "la_bitset_clear", "la_bitset_set_range_touched", "la_bitset_any_and_set_touched", "la_bitset_clear_touched"] }
 }

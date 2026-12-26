@@ -14,6 +14,10 @@
 #include <cstring>
 #include <format>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 #include "settings/larecomp_settings.h"
 #include <rex/xenos/texture.h>
 #include <rex/logging/log_category.h>
@@ -39,6 +43,188 @@ namespace mcla::gpu {
 namespace xe = rex::xenos;
 
 namespace {
+
+constexpr uint32_t kBitsetOverlap = 0xFFFFFFFEu;
+constexpr uint32_t kBitsetOverflow = 0xFFFFFFFFu;
+
+#ifndef LARECOMP_BLOOD
+inline uint64_t BitsetRangeMask(uint32_t lo, uint32_t hi) {
+  return (~uint64_t(0) << lo) & (~uint64_t(0) >> (63u - hi));
+}
+#endif
+
+inline bool BitsetAny(const uint64_t* l1, const uint64_t* l2, uint32_t first, uint32_t last) {
+#ifdef LARECOMP_BLOOD
+  return la_bitset_any(l1, ResolveMemory::kL1Words, l2, ResolveMemory::kL2Words, first, last);
+#else
+  if (first > last || first >= ResolveMemory::kPageCount) {
+    return false;
+  }
+  const uint32_t end = last >= ResolveMemory::kPageCount ? ResolveMemory::kPageCount - 1 : last;
+  const uint32_t w0 = first >> 6;
+  const uint32_t w1 = end >> 6;
+  const uint32_t b0 = first & 63u;
+  const uint32_t b1 = end & 63u;
+  if (w0 == w1) {
+    return (l1[w0] & BitsetRangeMask(b0, b1)) != 0;
+  }
+  if ((l1[w0] & (~uint64_t(0) << b0)) != 0) {
+    return true;
+  }
+  if ((l1[w1] & (~uint64_t(0) >> (63u - b1))) != 0) {
+    return true;
+  }
+  if (w0 + 1 < w1) {
+    const uint32_t m0 = w0 + 1;
+    const uint32_t m1 = w1 - 1;
+    const uint32_t g0 = m0 >> 6;
+    const uint32_t g1 = m1 >> 6;
+    const uint32_t gb0 = m0 & 63u;
+    const uint32_t gb1 = m1 & 63u;
+    if (g0 == g1) {
+      return (l2[g0] & BitsetRangeMask(gb0, gb1)) != 0;
+    }
+    if ((l2[g0] & (~uint64_t(0) << gb0)) != 0) {
+      return true;
+    }
+    if ((l2[g1] & (~uint64_t(0) >> (63u - gb1))) != 0) {
+      return true;
+    }
+    for (uint32_t g = g0 + 1; g < g1; ++g) {
+      if (l2[g] != 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+#endif
+}
+
+inline void BitsetSet(uint64_t* l1, uint64_t* l2, uint32_t page) {
+#ifdef LARECOMP_BLOOD
+  la_bitset_set(l1, ResolveMemory::kL1Words, l2, ResolveMemory::kL2Words, page);
+#else
+  if (page >= ResolveMemory::kPageCount) {
+    return;
+  }
+  const uint32_t w = page >> 6;
+  const uint32_t b = page & 63u;
+  if (l1[w] == 0) {
+    l2[w >> 6] |= uint64_t(1) << (w & 63u);
+  }
+  l1[w] |= uint64_t(1) << b;
+#endif
+}
+
+inline void BitsetClear(uint64_t* l1, uint64_t* l2, uint32_t page) {
+#ifdef LARECOMP_BLOOD
+  la_bitset_clear(l1, ResolveMemory::kL1Words, l2, ResolveMemory::kL2Words, page);
+#else
+  if (page >= ResolveMemory::kPageCount) {
+    return;
+  }
+  const uint32_t w = page >> 6;
+  const uint32_t b = page & 63u;
+  const uint64_t updated = l1[w] & ~(uint64_t(1) << b);
+  l1[w] = updated;
+  if (updated == 0) {
+    l2[w >> 6] &= ~(uint64_t(1) << (w & 63u));
+  }
+#endif
+}
+
+inline uint32_t BitsetSetRangeTouched(uint64_t* l1, uint64_t* l2, uint32_t* touched,
+                                      uint32_t touched_count, uint32_t max_touched,
+                                      uint32_t first, uint32_t last) {
+#ifdef LARECOMP_BLOOD
+  return la_bitset_set_range_touched(l1, ResolveMemory::kL1Words, l2, ResolveMemory::kL2Words,
+                                     touched, max_touched, touched_count, max_touched, first,
+                                     last);
+#else
+  if (touched_count > max_touched) {
+    return kBitsetOverflow;
+  }
+  if (first > last || first >= ResolveMemory::kPageCount) {
+    return touched_count;
+  }
+  const uint32_t end = last >= ResolveMemory::kPageCount ? ResolveMemory::kPageCount - 1 : last;
+  const uint32_t w0 = first >> 6;
+  const uint32_t w1 = end >> 6;
+  const uint32_t b0 = first & 63u;
+  const uint32_t b1 = end & 63u;
+  const uint32_t span_words = w1 - w0 + 1;
+  if (span_words > max_touched - touched_count) {
+    uint32_t needed = 0;
+    for (uint32_t scan = w0; scan <= w1; ++scan) {
+      if (l1[scan] == 0) {
+        ++needed;
+      }
+    }
+    if (needed > max_touched - touched_count) {
+      return kBitsetOverflow;
+    }
+  }
+  uint32_t count = touched_count;
+  if (w0 == w1) {
+    if (l1[w0] == 0) {
+      touched[count++] = w0;
+      l2[w0 >> 6] |= uint64_t(1) << (w0 & 63u);
+    }
+    l1[w0] |= BitsetRangeMask(b0, b1);
+    return count;
+  }
+  if (l1[w0] == 0) {
+    touched[count++] = w0;
+    l2[w0 >> 6] |= uint64_t(1) << (w0 & 63u);
+  }
+  l1[w0] |= ~uint64_t(0) << b0;
+  for (uint32_t w = w0 + 1; w < w1; ++w) {
+    if (l1[w] == 0) {
+      touched[count++] = w;
+      l2[w >> 6] |= uint64_t(1) << (w & 63u);
+    }
+    l1[w] = ~uint64_t(0);
+  }
+  if (l1[w1] == 0) {
+    touched[count++] = w1;
+    l2[w1 >> 6] |= uint64_t(1) << (w1 & 63u);
+  }
+  l1[w1] |= ~uint64_t(0) >> (63u - b1);
+  return count;
+#endif
+}
+
+inline uint32_t BitsetAnyAndSetTouched(uint64_t* l1, uint64_t* l2, uint32_t* touched,
+                                         uint32_t touched_count, uint32_t max_touched,
+                                         uint32_t first, uint32_t last) {
+#ifdef LARECOMP_BLOOD
+  return la_bitset_any_and_set_touched(l1, ResolveMemory::kL1Words, l2, ResolveMemory::kL2Words,
+                                       touched, max_touched, touched_count, max_touched, first,
+                                       last);
+#else
+  if (BitsetAny(l1, l2, first, last)) {
+    return kBitsetOverlap;
+  }
+  return BitsetSetRangeTouched(l1, l2, touched, touched_count, max_touched, first, last);
+#endif
+}
+
+inline void BitsetClearTouched(uint64_t* l1, uint64_t* l2, const uint32_t* touched,
+                               uint32_t touched_len, uint32_t touched_count) {
+#ifdef LARECOMP_BLOOD
+  la_bitset_clear_touched(l1, ResolveMemory::kL1Words, l2, ResolveMemory::kL2Words, touched,
+                          touched_len, touched_count);
+#else
+  const uint32_t n = std::min(touched_count, touched_len);
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t w = touched[i];
+    if (w < ResolveMemory::kL1Words) {
+      l1[w] = 0;
+      l2[w >> 6] &= ~(uint64_t(1) << (w & 63u));
+    }
+  }
+#endif
+}
 
 bool TraceVinylKey(const TextureKey& key) {
   return larecomp::vinyl_trace::Enabled() &&
@@ -246,6 +432,18 @@ bool ResolveMemory::Initialize(Device& device, FrameRing& frames, BindlessHeap& 
   }
   chunk_slot_.assign(kChunkCount, kNoChunk);
   page_flags_.assign(kPageCount, 0);
+  newer_l1_.fill(0);
+  newer_l2_.fill(0);
+  newer_low_page_ = UINT32_MAX;
+  newer_high_page_ = 0;
+  choose_l1_.fill(0);
+  choose_l2_.fill(0);
+  choose_touched_count_ = 0;
+  choose_overflow_.clear();
+  wave_l1_.fill(0);
+  wave_l2_.fill(0);
+  wave_touched_count_ = 0;
+  wave_overflow_.clear();
   page_sequence_.assign(kPageCount, 0);
   page_writer_.assign(kPageCount, 0xFF);
   page_writer_key_.assign(kPageCount, 0);
@@ -424,7 +622,14 @@ void ResolveMemory::Shutdown() {
   }
   pending_.clear();
   chosen_.clear();
-  choose_spans_.clear();
+  choose_l1_.fill(0);
+  choose_l2_.fill(0);
+  choose_touched_count_ = 0;
+  choose_overflow_.clear();
+  wave_l1_.fill(0);
+  wave_l2_.fill(0);
+  wave_touched_count_ = 0;
+  wave_overflow_.clear();
   last_batch_.clear();
   ahead_.clear();
   ahead_spans_.clear();
@@ -464,6 +669,10 @@ void ResolveMemory::Shutdown() {
   table_.reset();
   chunk_slot_.clear();
   page_flags_.clear();
+  newer_l1_.fill(0);
+  newer_l2_.fill(0);
+  newer_low_page_ = UINT32_MAX;
+  newer_high_page_ = 0;
   page_sequence_.clear();
   page_writer_.clear();
   page_writer_key_.clear();
@@ -589,6 +798,7 @@ void ResolveMemory::Sync() {
       ++stats_.cpu_writes;
       if (flags & kNewer) {
         ++stats_.cpu_writes_newer;
+        BitsetClear(newer_l1_.data(), newer_l2_.data(), page);
       }
       flags = 0;
       page_sequence_[page] = ++sequence_;
@@ -1177,6 +1387,7 @@ bool ResolveMemory::Encode(plume::RenderCommandList* list, const Copy& copy, Fus
       flags = uint8_t((flags | kValid) & ~kInherited);
     }
     flags |= kNewer;
+    BitsetSet(newer_l1_.data(), newer_l2_.data(), page);
     page_sequence_[page] = ++sequence_;
     page_writer_[page] = uint8_t(key.format);
     page_writer_key_[page] = writer;
@@ -1279,21 +1490,48 @@ template <typename Seed>
 size_t ResolveMemory::Choose(Seed&& seed) {
   const cpu_timing::Scope cpu_scope(cpu_timing::Section::kBatchChoose);
   chosen_.assign(pending_.size(), 0);
-  choose_spans_.clear();
+  BitsetClearTouched(choose_l1_.data(), choose_l2_.data(), choose_touched_.data(), kL1Words,
+                     choose_touched_count_);
+  choose_touched_count_ = 0;
+  choose_overflow_.clear();
   size_t count = 0;
   // Newest first: an older encode over a chosen one's pages runs before it.
   for (size_t i = pending_.size(); i-- > 0;) {
     const Pending& p = pending_[i];
     bool pick = seed(p);
-    for (size_t s = 0; !pick && s < choose_spans_.size(); ++s) {
-      pick = p.first_page <= choose_spans_[s].last && choose_spans_[s].first <= p.last_page;
+    if (!pick && p.first_page <= p.last_page) {
+      pick = BitsetAny(choose_l1_.data(), choose_l2_.data(), p.first_page, p.last_page);
+      if (!pick && !choose_overflow_.empty()) {
+        for (const PageSpan& s : choose_overflow_) {
+          if (p.first_page <= s.last && s.first <= p.last_page) {
+            pick = true;
+            break;
+          }
+        }
+      }
     }
     if (pick) {
       chosen_[i] = 1;
       ++count;
-      choose_spans_.push_back({p.first_page, p.last_page});
+      if (p.first_page <= p.last_page) {
+        if (p.first_page < kPageCount) {
+          const uint32_t updated = BitsetSetRangeTouched(
+              choose_l1_.data(), choose_l2_.data(), choose_touched_.data(), choose_touched_count_,
+              kL1Words, p.first_page, p.last_page);
+          if (updated != kBitsetOverflow) {
+            choose_touched_count_ = updated;
+          }
+        }
+        if (p.last_page >= kPageCount) {
+          choose_overflow_.push_back({p.first_page, p.last_page});
+        }
+      }
     }
   }
+  BitsetClearTouched(choose_l1_.data(), choose_l2_.data(), choose_touched_.data(), kL1Words,
+                     choose_touched_count_);
+  choose_touched_count_ = 0;
+  choose_overflow_.clear();
   return count;
 }
 
@@ -1405,7 +1643,10 @@ void ResolveMemory::Record(plume::RenderCommandList* list, FlushReason reason, s
   }
   list->setComputeDescriptorSet(encode_set_.get(), 4);
   list->setPipeline(encode_pipelines_[0].get());
-  wave_.clear();
+  BitsetClearTouched(wave_l1_.data(), wave_l2_.data(), wave_touched_.data(), kL1Words,
+                     wave_touched_count_);
+  wave_touched_count_ = 0;
+  wave_overflow_.clear();
   size_t kept = 0;
   for (size_t i = 0; i < pending_.size(); ++i) {
     if (!recorded(i)) {
@@ -1428,21 +1669,59 @@ void ResolveMemory::Record(plume::RenderCommandList* list, FlushReason reason, s
     }
     // Encodes over the same pages keep the order the resolves had.
     bool overlaps = false;
-    for (const auto& range : wave_) {
-      if (p.first_page <= range.second && range.first <= p.last_page) {
-        overlaps = true;
-        break;
+    bool inserted = false;
+    if (p.first_page <= p.last_page) {
+      if (p.last_page < kPageCount) {
+        // Common path: single check+insert crossing into Blood.
+        const uint32_t res = BitsetAnyAndSetTouched(
+            wave_l1_.data(), wave_l2_.data(), wave_touched_.data(), wave_touched_count_, kL1Words,
+            p.first_page, p.last_page);
+        if (res == kBitsetOverlap) {
+          overlaps = true;
+        } else if (res != kBitsetOverflow) {
+          wave_touched_count_ = res;
+          inserted = true;
+        }
+      } else {
+        overlaps = BitsetAny(wave_l1_.data(), wave_l2_.data(), p.first_page, p.last_page);
+        if (!overlaps && !wave_overflow_.empty()) {
+          for (const PageSpan& range : wave_overflow_) {
+            if (p.first_page <= range.last && range.first <= p.last_page) {
+              overlaps = true;
+              break;
+            }
+          }
+        }
       }
     }
     if (overlaps) {
       PoolBarrier(list, PoolAccess::kComputeWrite);
-      wave_.clear();
+      BitsetClearTouched(wave_l1_.data(), wave_l2_.data(), wave_touched_.data(), kL1Words,
+                         wave_touched_count_);
+      wave_touched_count_ = 0;
+      wave_overflow_.clear();
       ++stats_.waves;
     }
-    wave_.emplace_back(p.first_page, p.last_page);
+    if (!inserted && p.first_page <= p.last_page) {
+      if (p.first_page < kPageCount) {
+        const uint32_t updated = BitsetSetRangeTouched(
+            wave_l1_.data(), wave_l2_.data(), wave_touched_.data(), wave_touched_count_, kL1Words,
+            p.first_page, p.last_page);
+        if (updated != kBitsetOverflow) {
+          wave_touched_count_ = updated;
+        }
+      }
+      if (p.last_page >= kPageCount) {
+        wave_overflow_.push_back({p.first_page, p.last_page});
+      }
+    }
     list->setComputePushConstants(0, p.push.data(), 0, uint32_t(sizeof(p.push)));
     list->dispatch(p.groups_x, p.groups_y, 1);
   }
+  BitsetClearTouched(wave_l1_.data(), wave_l2_.data(), wave_touched_.data(), kL1Words,
+                     wave_touched_count_);
+  wave_touched_count_ = 0;
+  wave_overflow_.clear();
   pending_.resize(kept);
   if (mark_pass && reason == FlushReason::kDepthEncode) {
     pass_timing_->Mark(list, "resolve memory encode (depth)");
@@ -1498,10 +1777,8 @@ bool ResolveMemory::Holds(const TextureKey& key) {
     const uint32_t first = std::max(r[0] >> kPageShift, newer_low_page_);
     const uint32_t last = std::min(
         uint32_t((uint64_t(r[0]) + r[1] - 1) >> kPageShift), std::min(newer_high_page_, kPageCount - 1));
-    for (uint32_t page = first; page <= last; ++page) {
-      if (page_flags_[page] & kNewer) {
-        return true;
-      }
+    if (BitsetAny(newer_l1_.data(), newer_l2_.data(), first, last)) {
+      return true;
     }
   }
   return false;
@@ -1514,12 +1791,7 @@ bool ResolveMemory::HoldsRange(uint32_t address, uint32_t length) const {
   const uint32_t first = std::max(address >> kPageShift, newer_low_page_);
   const uint32_t last = std::min(uint32_t((uint64_t(address) + length - 1) >> kPageShift),
                                  std::min(newer_high_page_, kPageCount - 1));
-  for (uint32_t page = first; page <= last; ++page) {
-    if (page_flags_[page] & kNewer) {
-      return true;
-    }
-  }
-  return false;
+  return BitsetAny(newer_l1_.data(), newer_l2_.data(), first, last);
 }
 
 ResolveMemory::VertexChunk* ResolveMemory::VertexChunkFor(uint64_t bytes) {
@@ -2088,6 +2360,7 @@ int64_t ResolveMemory::TakeAhead() {
     }
     std::memcpy(out, it->second.bytes.data(), kPageBytes);
     page_flags_[page] &= uint8_t(~kNewer);
+    BitsetClear(newer_l1_.data(), newer_l2_.data(), page);
     ahead_.erase(it);
     ++taken;
   }
@@ -2385,6 +2658,7 @@ int64_t ResolveMemory::WriteBack(uint32_t address, uint32_t size,
     }
     std::memcpy(out, mapped + i * kPageBytes, kPageBytes);
     page_flags_[page] &= uint8_t(~kNewer);
+    BitsetClear(newer_l1_.data(), newer_l2_.data(), page);
     ++written;
   }
   readback_buffer_->unmap();
