@@ -15,3 +15,24 @@ set_property(TARGET plume PROPERTY SOURCES "${_sources}" "${_output}")
 target_include_directories(plume PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu")
 add_custom_target(larecomp_compact_plume DEPENDS "${_output}")
 add_dependencies(plume larecomp_compact_plume)
+
+option(LARECOMP_BLOOD "Build the native ARM64 Vulkan rules with Blood" OFF)
+if(LARECOMP_BLOOD)
+    find_program(BLOOD_EXECUTABLE blood HINTS "${PROJECT_SOURCE_DIR}/out/blood-kit" REQUIRED)
+    set(_blood_dir "${PROJECT_SOURCE_DIR}/blood")
+    set(_archive "${CMAKE_CURRENT_BINARY_DIR}/libla_blood.a")
+    set(_header "${CMAKE_CURRENT_BINARY_DIR}/la_blood.h")
+    file(GLOB _blood_sources CONFIGURE_DEPENDS "${_blood_dir}/*.blood")
+    add_custom_command(OUTPUT "${_archive}" "${_header}"
+        COMMAND "${BLOOD_EXECUTABLE}" build la_barrier_table --release --emit staticlib
+                --emit-header "${_header}" -o "${_archive}"
+        WORKING_DIRECTORY "${_blood_dir}"
+        DEPENDS ${_blood_sources} "${BLOOD_EXECUTABLE}" VERBATIM)
+    add_custom_target(la_blood_build DEPENDS "${_archive}" "${_header}")
+    add_library(la_blood STATIC IMPORTED)
+    set_target_properties(la_blood PROPERTIES IMPORTED_LOCATION "${_archive}"
+        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}"
+        INTERFACE_COMPILE_DEFINITIONS LARECOMP_BLOOD=1)
+    add_dependencies(la_blood la_blood_build)
+    target_link_libraries(plume PRIVATE la_blood)
+endif()

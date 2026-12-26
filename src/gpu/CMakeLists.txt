@@ -325,6 +325,9 @@ add_executable(larecomp_draw_be_words_scalar_test EXCLUDE_FROM_ALL draw_be_words
 target_compile_definitions(larecomp_draw_be_words_scalar_test PRIVATE MCLA_DRAW_BE_FORCE_SCALAR)
 # Property-based regression tests for ARM64/Linux/TBDR/Thor/Mangmi fixes.
 add_executable(larecomp_arm64_property_test EXCLUDE_FROM_ALL arm64_property_test.cpp)
+if(TARGET la_blood)
+    target_link_libraries(larecomp_arm64_property_test PRIVATE la_blood)
+endif()
 target_include_directories(larecomp_arm64_property_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_include_directories(larecomp_arm64_property_test SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/thirdparty/plume/contrib/Vulkan-Headers/include)
 # Build and run larecomp_gather_constant_bank_test to check empty bank handling.

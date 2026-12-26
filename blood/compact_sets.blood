@@ -1,0 +1,76 @@
+/// Port of `src/gpu/compact_sets.h` (`mcla::gpu::compact_sets`).
+///
+/// Host passes bind the very same heap four times for float, uint and
+/// multisample views. The array index still selects the actual image.
+///
+/// C ABI: `bool la_compact_remap(uint32_t *code, size_t words)` — the
+/// `mut [u32]` parameter lowers to `(uint32_t *, size_t)`, so the array
+/// and its length arrive as one slice and are remapped in place.
+namespace compact_sets
+
+priv fn physical(logical: u32) -> u32 {
+    if logical < 4 { 0 } else { logical - 3 }
+}
+
+/// DXC emits literal OpDecorate DescriptorSet. Leave bindings, other
+/// decorations and the disk cache untouched. Reject malformed instructions.
+@export("la_compact_remap")
+pub fn la_compact_remap(mut code: [u32]) -> bool {
+    if code.len() < 5 { return false }
+    if code[0] != 0x07230203 { return false }
+    let words = code.len()
+    let i = 5
+    while i < words {
+        let count = code[i] >> 16
+        if count == 0 || count.to_u64() > words - i { return false }
+        if (code[i] & 0xffff) == 71 && count == 4 && code[i + 2] == 34 {
+            code[i + 3] = physical(code[i + 3])
+        }
+        i += count.to_u64()
+    }
+    true
+}
+
+test "remaps OpDecorate DescriptorSet, leaving other words alone" {
+    let code: [u32; 9] = [0x07230203, 0, 0, 0, 0, 0x00040047, 0, 34, 5]
+    assert la_compact_remap(mut code)
+    assert code[8] == 2
+    assert code[0] == 0x07230203 && code[5] == 0x00040047 && code[7] == 34
+}
+
+test "physical collapses logical sets 0..=3 to 0 and shifts the rest" {
+    for logical in 0..8u32 {
+        let code: [u32; 9] = [0x07230203, 0, 0, 0, 0, 0x00040047, 0, 34, logical]
+        assert la_compact_remap(mut code)
+        assert code[8] == if logical < 4 { 0 } else { logical - 3 }
+    }
+}
+
+test "rejects short input, bad magic and malformed instructions" {
+    let short: [u32; 4] = [0x07230203, 0, 0, 0]
+    assert !la_compact_remap(mut short)
+    let bad_magic: [u32; 5] = [0x07230204, 0, 0, 0, 0]
+    assert !la_compact_remap(mut bad_magic)
+    let zero_count: [u32; 6] = [0x07230203, 0, 0, 0, 0, 0x00000047]
+    assert !la_compact_remap(mut zero_count)
+    let overrun: [u32; 6] = [0x07230203, 0, 0, 0, 0, 0x00040047]
+    assert !la_compact_remap(mut overrun)
+}
+
+test "non-OpDecorate and non-DescriptorSet instructions are untouched" {
+    let other_op: [u32; 9] = [0x07230203, 0, 0, 0, 0, 0x00040048, 0, 34, 5]
+    assert la_compact_remap(mut other_op)
+    assert other_op[8] == 5
+    let other_decoration: [u32; 9] = [0x07230203, 0, 0, 0, 0, 0x00040047, 0, 35, 5]
+    assert la_compact_remap(mut other_decoration)
+    assert other_decoration[8] == 5
+    let wrong_count: [u32; 10] = [0x07230203, 0, 0, 0, 0, 0x00050047, 0, 34, 5, 0]
+    assert la_compact_remap(mut wrong_count)
+    assert wrong_count[8] == 5
+}
+
+test "a malformed tail preserves earlier edits and leaves the tail intact" {
+    let code: [u32; 10] = [0x07230203, 0, 0, 0, 0, 0x00040047, 1, 34, 0xffffffff, 0x00040047]
+    assert !la_compact_remap(mut code)
+    assert code[8] == 0xfffffffc && code[9] == 0x00040047
+}

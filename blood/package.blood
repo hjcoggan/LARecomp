@@ -1,0 +1,5 @@
+Package {
+    name: "larecomp"
+    caps: []
+    ffi: Ffi { symbols: ["la_compact_remap", "la_barrier_table"] }
+}

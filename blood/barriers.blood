@@ -1,0 +1,43 @@
+// Plume RenderTextureLayout order. Encode Vulkan 1.0 stage/access flags in
+// parallel pairs. A zero stage asks the caller to supply its dynamic fallback.
+priv fn barrier(layout: u32, source: bool, graphics: bool, compute: bool) -> (u32, u32) {
+    let shaders: u32 = if graphics { 0x88 } else { 0 }
+    if compute { shaders |= 0x800 }
+    match layout {
+        0 => (1, 0),
+        2 => (shaders, if source { 0 } else { 0x20 }),
+        3 => (0x400, if source { 0x100 } else { 0x180 }),
+        4 => (0x300, if source { 0x400 } else { 0x600 }),
+        5 => (0x380, if source { 0 } else { 0x220 }),
+        6 | 8 => (0x1000, if source { 0 } else { 0x800 }),
+        7 | 9 => (0x1000, 0x1000),
+        10 => (0x2000, 0),
+        _ => (0, 0x18000),
+    }
+}
+
+// Generate once so a draw never crosses the runtime boundary.
+@export("la_barrier_table")
+pub fn la_barrier_table(mut pairs: [u32]) -> u32 {
+    if pairs.len() != 176 { return 0 }
+    for i in 0..88 {
+        let (stage, access) = barrier((i / 8).to_u32(), (i & 1) != 0, (i & 2) != 0, (i & 4) != 0)
+        pairs[2 * i] = stage
+        pairs[2 * i + 1] = access
+    }
+    1
+}
+
+test "read-only source layouts never advertise a write hazard" {
+    for layout in [0u32, 2, 5, 6, 8, 10] {
+        let (_, access) = barrier(layout, true, true, true)
+        assert access == 0
+    }
+}
+
+test "shader stages preserve both requested queues" {
+    let (stage, access) = barrier(2, false, true, true)
+    assert stage == 0x888 && access == 0x20
+    let (fallback, _) = barrier(2, false, false, false)
+    assert fallback == 0
+}

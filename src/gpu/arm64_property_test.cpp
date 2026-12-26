@@ -71,7 +71,7 @@ void TestCompactSetsProperties() {
     }
   }
 
-  // Randomized SPIR-V streams: bounds safety, exact DescriptorSet remapping, idempotence.
+  // Randomized SPIR-V streams: bounds safety, exact DescriptorSet remapping, repeated application.
   std::mt19937 rng(0x540b813au);
   for (int trial = 0; trial < 2000; ++trial) {
     // Reject truncated and bad-magic inputs.
@@ -131,14 +131,14 @@ void TestCompactSetsProperties() {
       }
     }
 
-    // Idempotence when all sets are in {0..6} (physical {0..3} maps back to 0).
+    // Remapping is not idempotent. Logical set 6 becomes 3, then 0.
     std::vector<uint32_t> small = orig;
     for (size_t pos : ds_positions) small[pos] %= 7u;
     CHECK(cs::Remap(small.data(), small.size()));
     std::vector<uint32_t> again = small;
     CHECK(cs::Remap(again.data(), again.size()));
     for (size_t pos : ds_positions) {
-      CHECK(again[pos] == cs::Physical(small[pos]));
+      CHECK(again[pos] == 0);
     }
   }
 
@@ -153,6 +153,12 @@ void TestCompactSetsProperties() {
 
 // 2. TBDR LayoutStageAccess + ListState + RenderPassKey (164f2663 + invariant fixes).
 void TestPlumeTbdrProperties() {
+#ifdef LARECOMP_BLOOD
+  std::array<uint32_t, 176> pairs{};
+  CHECK(!la_barrier_table(pairs.data(), pairs.size() - 1));
+  CHECK(la_barrier_table(pairs.data(), pairs.size()) == 1);
+  CHECK(pairs[0] == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+#endif
   const VkPipelineStageFlags fallbacks[] = {
       0,
       VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
@@ -170,6 +176,8 @@ void TestPlumeTbdrProperties() {
         for (int g = 0; g <= 1; ++g) {
           for (int c = 0; c <= 1; ++c) {
             const auto info = tbdr::LayoutStageAccess(layout, fb, is_src != 0, g != 0, c != 0);
+            const auto reference = tbdr::NativeLayoutStageAccess(layout, fb, is_src, g, c);
+            CHECK(info.stage == reference.stage && info.access == reference.access);
             CHECK(info.stage != 0);
             // Read-only layouts (UNKNOWN=0, SHADER_READ=2, DEPTH_READ=5, COPY_SOURCE=6, RESOLVE_SOURCE=8, PRESENT=10)
             // must have zero src access (so RAR barriers can be skipped safely).

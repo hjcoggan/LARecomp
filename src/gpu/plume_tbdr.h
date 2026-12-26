@@ -35,6 +35,9 @@
 #include <vector>
 
 #include <vulkan/vulkan.h>
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu::plume_tbdr {
 
@@ -64,8 +67,8 @@ struct StageAccess {
 //   0 UNKNOWN, 1 GENERAL, 2 SHADER_READ, 3 COLOR_WRITE, 4 DEPTH_WRITE,
 //   5 DEPTH_READ, 6 COPY_SOURCE, 7 COPY_DEST, 8 RESOLVE_SOURCE,
 //   9 RESOLVE_DEST, 10 PRESENT.
-inline StageAccess LayoutStageAccess(uint32_t layout, VkPipelineStageFlags fallback_stages,
-                                     bool is_src, bool graphics_bit, bool compute_bit) {
+inline StageAccess NativeLayoutStageAccess(uint32_t layout, VkPipelineStageFlags fallback_stages,
+                                           bool is_src, bool graphics_bit, bool compute_bit) {
   const VkPipelineStageFlags shader_read_stages =
       (graphics_bit ? (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
                     : 0) |
@@ -109,6 +112,29 @@ inline StageAccess LayoutStageAccess(uint32_t layout, VkPipelineStageFlags fallb
       return {fallback_stages ? fallback_stages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
   }
+}
+
+inline StageAccess LayoutStageAccess(uint32_t layout, VkPipelineStageFlags fallback_stages,
+                                     bool is_src, bool graphics_bit, bool compute_bit) {
+#ifdef LARECOMP_BLOOD
+  static const auto table = [] {
+    std::array<uint32_t, 11 * 8 * 2> pairs{};
+    if (!la_barrier_table(pairs.data(), pairs.size())) pairs.fill(0);
+    return pairs;
+  }();
+  // UNKNOWN always maps to TOP_OF_PIPE. Zero means initialization failed.
+  if (table[0]) {
+    const unsigned flags = unsigned(is_src) | (unsigned(graphics_bit) << 1) | (unsigned(compute_bit) << 2);
+    const unsigned index = 2 * ((layout <= 10 ? layout : 1) * 8 + flags);
+    StageAccess result{table[index], table[index + 1]};
+    if (!result.stage) {
+      result.stage = fallback_stages ? fallback_stages :
+          (layout == 2 ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
+    return result;
+  }
+#endif
+  return NativeLayoutStageAccess(layout, fallback_stages, is_src, graphics_bit, compute_bit);
 }
 
 struct PendingClear {
