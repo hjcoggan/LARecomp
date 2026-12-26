@@ -494,8 +494,8 @@ void DecodeDxtImage(const uint8_t* src_base, uint32_t src_pitch, uint32_t width_
 // - The fetch's endian swap is a permutation inside aligned 2 or 4 byte units, so it commutes
 //   with taking a block out of memory: swapping the bytes of every unit of the source and then
 //   reading blocks is what ReadBlock does, also for blocks smaller than the unit.
-// - Everything the reference reads is checked once for the whole level (the highest tile origin
-//   plus the largest inner offset against `readable`). A level that does not pass, which is the
+// - Everything the reference reads is checked once for the whole level (the full tile bound,
+//   then exact tiled reach with Blood if needed). A level that does not pass, which is the
 //   rare one at the end of committed memory, and any case outside the tables (a block size that is
 //   not 1, 2, 4, 8 or 16; a load that does not match the block size; a linear pitch that is not a
 //   multiple of the block) is decoded by the reference, so incomplete levels, zero fill and the
@@ -896,8 +896,18 @@ bool CopyBlocks(const Source& s, uint32_t width_blocks, uint32_t height_blocks, 
     const uint32_t last_ty = (s.offset_y + height_blocks - 1) >> 5;
     const uint64_t last_origin = uint32_t(
         xe::GetTiledOffset2D(int32_t(last_tx << 5), int32_t(last_ty << 5), pitch_blocks, log2));
-    if (last_origin + t.max_inner[log2] + std::max(bpb, unit) > s.readable) {
+    const uint32_t read_unit = std::max(bpb, unit);
+    if (last_origin + t.max_inner[log2] + read_unit > s.readable) {
+#ifdef LARECOMP_BLOOD
+      // Padding after a partial tile may be uncommitted. CopyRun loads only complete
+      // runs (exactly 8 or 16 bytes), and CopyBytes stays within the aligned swap
+      // unit. The same bound as ReadBlock therefore covers both kinds of loads.
+      const auto end = la_tiled_reach(s.offset_x, s.offset_y, width_blocks, height_blocks,
+                                      pitch_blocks, log2, read_unit);
+      if (!end || end > s.readable) return false;
+#else
       return false;
+#endif
     }
     const UntileFn fn = PickUntile(log2, mode, simd);
     if (!fn) {
