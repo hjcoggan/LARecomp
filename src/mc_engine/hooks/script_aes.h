@@ -12,8 +12,9 @@
 // A block is the 16 bytes in memory order too. Nothing is swapped.
 //
 // Two implementations with the same result:
-//   DecryptAesNi      AES-NI, 8 independent blocks at a time (x86-64 with the AES feature bit).
-//   DecryptPortable   the same table algorithm as the game's code, in plain C++.
+//   DecryptAesNi         AES-NI, 8 independent blocks at a time (x86-64 with the AES feature bit).
+//   DecryptArm64Crypto   ARM64 Crypto Extensions, 8 independent blocks at a time (HWCAP_AES).
+//   DecryptPortable      the same table algorithm as the game's code, in plain C++.
 // `passes` decrypts every block that many times in a row, in place (the game does it 16 times).
 //
 // Header only and free of the rest of the program, so the tables and both paths can be
@@ -38,6 +39,28 @@
 #else
 #define SCRIPT_AES_X86 0
 #define SCRIPT_AES_TARGET_AESNI
+#endif
+
+#if defined(__aarch64__)
+#define SCRIPT_AES_ARM64 1
+#include <arm_neon.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#ifndef HWCAP_AES
+#define HWCAP_AES (1UL << 3)
+#endif
+#endif
+#if defined(__clang__)
+#define SCRIPT_AES_TARGET_ARM64_AES __attribute__((target("crypto")))
+#elif defined(__GNUC__)
+#define SCRIPT_AES_TARGET_ARM64_AES __attribute__((target("+crypto")))
+#else
+#define SCRIPT_AES_TARGET_ARM64_AES
+#endif
+#else
+#define SCRIPT_AES_ARM64 0
+#define SCRIPT_AES_TARGET_ARM64_AES
 #endif
 
 namespace script_aes {
@@ -165,6 +188,7 @@ inline bool BuildDecryptSchedule(const uint8_t* key, size_t key_bytes, uint8_t* 
 // Decrypts `blocks` 16-byte blocks of `data` in place, `passes` times each, with the schedule
 // of `nr` rounds (10, 12 or 14). The table algorithm of the game's own code.
 inline void DecryptPortable(const uint8_t* schedule, int nr, uint8_t* data, size_t blocks, int passes) {
+    if (!schedule || !data || blocks == 0 || passes <= 0 || nr < 1 || nr > kMaxRounds) return;
     using detail::LoadBe32;
     using detail::Ror;
     using detail::StoreBe32;
@@ -272,13 +296,99 @@ inline void DecryptAesNi(const uint8_t* schedule, int nr, uint8_t* data, size_t 
 }
 #endif
 
+// True if this ARM64 CPU supports the AES crypto extensions (HWCAP_AES).
+inline bool CpuHasArm64Aes() {
+#if SCRIPT_AES_ARM64 && (defined(__linux__) || defined(__ANDROID__))
+    static const bool has_aes = (getauxval(AT_HWCAP) & HWCAP_AES) != 0;
+    return has_aes;
+#elif SCRIPT_AES_ARM64 && defined(__APPLE__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+#if SCRIPT_AES_ARM64
+// Same as DecryptPortable, with ARM64 Crypto Extensions. Only call it when CpuHasArm64Aes().
+// Eight independent blocks go through the rounds together to hide AESE/AESD+AESIMC latency;
+// remaining tail blocks go one at a time.
+SCRIPT_AES_TARGET_ARM64_AES inline void DecryptArm64Crypto(const uint8_t* schedule, int nr, uint8_t* data,
+                                                           size_t blocks, int passes) {
+    if (!schedule || !data || blocks == 0 || passes <= 0 || nr < 1 || nr > kMaxRounds) return;
+    uint8x16_t rk[kMaxRounds + 1];
+    for (int i = 0; i <= nr; ++i) rk[i] = vld1q_u8(schedule + 16 * i);
+    const uint8x16_t rk_first = rk[0];
+    const uint8x16_t rk_penult = rk[nr - 1];
+    const uint8x16_t rk_last = rk[nr];
+    const uint8x16_t rk_mid = veorq_u8(rk_last, rk_first);
+
+    constexpr int kLanes = 8;
+    size_t b = 0;
+    for (; b + kLanes <= blocks; b += kLanes) {
+        uint8x16_t s[kLanes];
+        for (int k = 0; k < kLanes; ++k) s[k] = vld1q_u8(data + 16 * (b + k));
+
+        if (nr == 1) {
+            for (int k = 0; k < kLanes; ++k) s[k] = vaesdq_u8(s[k], rk_first);
+            for (int pass = 1; pass < passes; ++pass) {
+                for (int k = 0; k < kLanes; ++k) s[k] = vaesdq_u8(s[k], rk_mid);
+            }
+        } else {
+            for (int k = 0; k < kLanes; ++k) s[k] = vaesimcq_u8(vaesdq_u8(s[k], rk_first));
+            for (int r = 1; r < nr - 1; ++r) {
+                const uint8x16_t kr = rk[r];
+                for (int k = 0; k < kLanes; ++k) s[k] = vaesimcq_u8(vaesdq_u8(s[k], kr));
+            }
+            for (int k = 0; k < kLanes; ++k) s[k] = vaesdq_u8(s[k], rk_penult);
+
+            for (int pass = 1; pass < passes; ++pass) {
+                for (int k = 0; k < kLanes; ++k) s[k] = vaesimcq_u8(vaesdq_u8(s[k], rk_mid));
+                for (int r = 1; r < nr - 1; ++r) {
+                    const uint8x16_t kr = rk[r];
+                    for (int k = 0; k < kLanes; ++k) s[k] = vaesimcq_u8(vaesdq_u8(s[k], kr));
+                }
+                for (int k = 0; k < kLanes; ++k) s[k] = vaesdq_u8(s[k], rk_penult);
+            }
+        }
+
+        for (int k = 0; k < kLanes; ++k) vst1q_u8(data + 16 * (b + k), veorq_u8(s[k], rk_last));
+    }
+
+    for (; b < blocks; ++b) {
+        uint8x16_t s = vld1q_u8(data + 16 * b);
+        if (nr == 1) {
+            s = vaesdq_u8(s, rk_first);
+            for (int pass = 1; pass < passes; ++pass) s = vaesdq_u8(s, rk_mid);
+        } else {
+            s = vaesimcq_u8(vaesdq_u8(s, rk_first));
+            for (int r = 1; r < nr - 1; ++r) s = vaesimcq_u8(vaesdq_u8(s, rk[r]));
+            s = vaesdq_u8(s, rk_penult);
+            for (int pass = 1; pass < passes; ++pass) {
+                s = vaesimcq_u8(vaesdq_u8(s, rk_mid));
+                for (int r = 1; r < nr - 1; ++r) s = vaesimcq_u8(vaesdq_u8(s, rk[r]));
+                s = vaesdq_u8(s, rk_penult);
+            }
+        }
+        vst1q_u8(data + 16 * b, veorq_u8(s, rk_last));
+    }
+}
+#else
+inline void DecryptArm64Crypto(const uint8_t* schedule, int nr, uint8_t* data, size_t blocks, int passes) {
+    DecryptPortable(schedule, nr, data, blocks, passes);
+}
+#endif
+
 struct KnownAnswerResult {
     bool portable_ok = false;
     bool aesni_available = false;
     bool aesni_ok = false;
+    bool arm64_aes_available = false;
+    bool arm64_aes_ok = false;
 };
 
 namespace detail {
+
+enum class TestBackend { kPortable, kAesNi, kArm64Crypto };
 
 inline bool HexEquals(const uint8_t* got, const char* hex) {
     for (int i = 0; i < 16; ++i) {
@@ -289,8 +399,7 @@ inline bool HexEquals(const uint8_t* got, const char* hex) {
 }
 
 // FIPS-197 appendix C: key 000102..., plaintext 00112233445566778899aabbccddeeff.
-// `use_aesni` picks the path. `passes` > 1 is checked against the portable path instead.
-inline bool CheckFips197(bool use_aesni) {
+inline bool CheckFips197(TestBackend backend) {
     static constexpr const char* kCipher[3] = {"69c4e0d86a7b0430d8cdb78070b4c55a",
                                                "dda97ca4864cdfe06eaf70a0ec0d7191",
                                                "8ea2b7ca516745bfeafc49904b496089"};
@@ -308,10 +417,16 @@ inline bool CheckFips197(bool use_aesni) {
             auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
             blk[i] = static_cast<uint8_t>((nib(kCipher[v][2 * i]) << 4) | nib(kCipher[v][2 * i + 1]));
         }
-        if (use_aesni) {
-            DecryptAesNi(schedule, nr, blk, 1, 1);
-        } else {
-            DecryptPortable(schedule, nr, blk, 1, 1);
+        switch (backend) {
+            case TestBackend::kAesNi:
+                DecryptAesNi(schedule, nr, blk, 1, 1);
+                break;
+            case TestBackend::kArm64Crypto:
+                DecryptArm64Crypto(schedule, nr, blk, 1, 1);
+                break;
+            case TestBackend::kPortable:
+                DecryptPortable(schedule, nr, blk, 1, 1);
+                break;
         }
         if (!HexEquals(blk, kPlain)) return false;
     }
@@ -319,7 +434,7 @@ inline bool CheckFips197(bool use_aesni) {
 }
 
 // Both paths on 13 blocks (one batch of 8 and a tail of 5) of a fixed pattern, 16 passes.
-inline bool PathsAgree() {
+inline bool PathsAgree(TestBackend backend) {
     for (size_t key_bytes : {size_t(16), size_t(24), size_t(32)}) {
         uint8_t key[32];
         for (size_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0xA5 ^ (i * 7));
@@ -329,7 +444,11 @@ inline bool PathsAgree() {
         uint8_t a[13 * 16], b[13 * 16];
         for (size_t i = 0; i < sizeof(a); ++i) a[i] = b[i] = static_cast<uint8_t>(i * 29 + 3);
         DecryptPortable(schedule, nr, a, 13, 16);
-        DecryptAesNi(schedule, nr, b, 13, 16);
+        if (backend == TestBackend::kArm64Crypto) {
+            DecryptArm64Crypto(schedule, nr, b, 13, 16);
+        } else {
+            DecryptAesNi(schedule, nr, b, 13, 16);
+        }
         if (std::memcmp(a, b, sizeof(a)) != 0) return false;
     }
     return true;
@@ -339,9 +458,17 @@ inline bool PathsAgree() {
 
 inline KnownAnswerResult RunKnownAnswerTests() {
     KnownAnswerResult r;
-    r.portable_ok = detail::CheckFips197(false);
+    r.portable_ok = detail::CheckFips197(detail::TestBackend::kPortable);
     r.aesni_available = CpuHasAesNi();
-    if (r.aesni_available) r.aesni_ok = detail::CheckFips197(true) && detail::PathsAgree();
+    if (r.aesni_available) {
+        r.aesni_ok = detail::CheckFips197(detail::TestBackend::kAesNi) &&
+                     detail::PathsAgree(detail::TestBackend::kAesNi);
+    }
+    r.arm64_aes_available = CpuHasArm64Aes();
+    if (r.arm64_aes_available) {
+        r.arm64_aes_ok = detail::CheckFips197(detail::TestBackend::kArm64Crypto) &&
+                         detail::PathsAgree(detail::TestBackend::kArm64Crypto);
+    }
     return r;
 }
 
