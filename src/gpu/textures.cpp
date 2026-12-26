@@ -12,10 +12,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 
 #include "settings/larecomp_settings.h"
 #include <rex/xenos/texture.h>
@@ -550,11 +552,13 @@ void TextureCache::Shutdown() {
   override_active_ = false;
   override_ = Override{};
   for (auto& [key, entry] : entries_) {
+    SetReplacement(*entry, nullptr);
     entry->views.Drop();
   }
   entries_.clear();
   for (auto& [hash, replacement] : replacements_) {
     if (replacement) {
+      assert(replacement->refs == 0);
       replacement->views.Drop();
     }
   }
@@ -1453,6 +1457,21 @@ bool TextureCache::Upload(Entry& e, plume::RenderCommandList* list, std::string*
   return ok;
 }
 
+void TextureCache::SetReplacement(Entry& entry, Replacement* replacement) {
+  if (entry.replacement == replacement) {
+    return;
+  }
+  if (entry.replacement) {
+    assert(entry.replacement->refs > 0);
+    --entry.replacement->refs;
+  }
+  entry.replacement = replacement;
+  if (replacement) {
+    assert(replacement->refs < std::numeric_limits<uint32_t>::max());
+    ++replacement->refs;
+  }
+}
+
 bool TextureCache::SelectReplacement(Entry& e, plume::RenderCommandList* list) {
   const bool dumping = larecomp::settings::mcla_gpu_texture_dump.Get();
   e.base_hash = 0;
@@ -1470,7 +1489,7 @@ bool TextureCache::SelectReplacement(Entry& e, plume::RenderCommandList* list) {
   Replacement* r =
       e.base_hash && !mods_.empty() ? ReplacementFor(e.base_hash, list) : nullptr;
   if (r != e.replacement) {
-    e.replacement = r;
+    SetReplacement(e, r);
     ++epoch_;  // what this texture's fetches bind changed
   }
   return r != nullptr;
@@ -1636,14 +1655,8 @@ bool TextureCache::PuddleMask(const TextureFetch& fetch) {
 
 void TextureCache::ReloadMods() {
   mods_.Initialize();
-  // Every replacement goes, refusals too: a refused file may have been fixed.
-  for (auto& [hash, r] : replacements_) {
-    if (r) {
-      r->views.Release(*frames_, *heap_);
-      frames_->Retire(std::move(r->texture));
-    }
-  }
-  replacements_.clear();
+  // Detach entries before clearing replacements_ so SetReplacement decrements
+  // refs on live objects and every replacement reaches refs == 0 before deletion.
   // An entry is uploaded again when it held a replacement or now has one; the
   // upload selects it. Entries uploaded while no mod was indexed have no hash
   // yet: it is taken here, once.
@@ -1656,11 +1669,25 @@ void TextureCache::ReloadMods() {
       }
     }
     if (e.replacement || (e.base_hash && mods_.Find(e.base_hash))) {
-      e.replacement = nullptr;
+      SetReplacement(e, nullptr);
       e.uploaded_version = 0;
       ++again;
     }
   }
+  // Every replacement goes, refusals too: a refused file may have been fixed.
+  for (auto& [hash, r] : replacements_) {
+    if (r) {
+      assert(r->refs == 0);
+#ifndef NDEBUG
+      for (const auto& [key, entry] : entries_) {
+        assert(entry->replacement != r.get());
+      }
+#endif
+      r->views.Release(*frames_, *heap_);
+      frames_->Retire(std::move(r->texture));
+    }
+  }
+  replacements_.clear();
   ++epoch_;  // no memoized binding may name a released slot
   REXLOG_INFO("[gpu] texture mods: reloaded, {} file(s), {} texture(s) uploaded again",
               mods_.size(), again);
@@ -1722,6 +1749,7 @@ uint64_t TextureCache::HashGuest(const Entry& e) {
 
 void TextureCache::Destroy(Entry& e, bool for_shutdown) {
   e.prefetch.reset();  // a worker may still hold it: the job keeps its own copy of the plan
+  SetReplacement(e, nullptr);
   for (RegionIndex::Id& id : e.region_ids) {
     if (id == RegionIndex::kNone) {
       continue;
@@ -1772,19 +1800,18 @@ void TextureCache::EvictSome() {
   // (a file refused stays remembered, null, so it is not read again).
   for (auto it = replacements_.begin(); it != replacements_.end();) {
     Replacement* r = it->second.get();
-    if (r && r->last_frame + kEvictFrames < frame_) {
-      bool held = false;
+    if (r && r->last_frame + kEvictFrames < frame_ && r->refs == 0) {
+#ifndef NDEBUG
       for (const auto& [key, entry] : entries_) {
-        held |= entry->replacement == r;
+        assert(entry->replacement != r);
       }
-      if (!held) {
-        r->views.Release(*frames_, *heap_);
-        frames_->Retire(std::move(r->texture));
-        device_->NoteReleased(r->bytes);
-        any = true;
-        it = replacements_.erase(it);
-        continue;
-      }
+#endif
+      r->views.Release(*frames_, *heap_);
+      frames_->Retire(std::move(r->texture));
+      device_->NoteReleased(r->bytes);
+      any = true;
+      it = replacements_.erase(it);
+      continue;
     }
     ++it;
   }
@@ -1820,20 +1847,19 @@ TrimResult TextureCache::Trim(uint64_t idle_frames, uint64_t bytes, uint32_t max
   for (auto it = replacements_.begin();
        it != replacements_.end() && result.bytes < bytes && result.items < max_items;) {
     Replacement* r = it->second.get();
-    if (r && r->last_frame + idle_frames < frame_) {
-      bool held = false;
+    if (r && r->last_frame + idle_frames < frame_ && r->refs == 0) {
+#ifndef NDEBUG
       for (const auto& [key, entry] : entries_) {
-        held |= entry->replacement == r;
+        assert(entry->replacement != r);
       }
-      if (!held) {
-        result.bytes += r->bytes;
-        ++result.items;
-        r->views.Release(*frames_, *heap_);
-        frames_->Retire(std::move(r->texture));
-        device_->NoteReleased(r->bytes);
-        it = replacements_.erase(it);
-        continue;
-      }
+#endif
+      result.bytes += r->bytes;
+      ++result.items;
+      r->views.Release(*frames_, *heap_);
+      frames_->Retire(std::move(r->texture));
+      device_->NoteReleased(r->bytes);
+      it = replacements_.erase(it);
+      continue;
     }
     ++it;
   }

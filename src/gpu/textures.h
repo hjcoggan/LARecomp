@@ -432,6 +432,7 @@ class TextureCache {
     TextureViews views;
     uint64_t bytes = 0;
     uint64_t last_frame = 0;
+    uint32_t refs = 0;  // live entries referencing this replacement (SetReplacement)
   };
   struct Entry {
     TextureKey key;
@@ -464,6 +465,7 @@ class TextureCache {
     // no mods and no dumping, or no base); the replacement it selects, null
     // when none: the guest's decode is what the entry holds then.
     uint64_t base_hash = 0;
+    // Mutated strictly through SetReplacement so Replacement::refs stays exact.
     Replacement* replacement = nullptr;
     // The levels a worker decodes (or decoded) ahead of the first draw that needs them; taken by
     // the Upload that follows, dropped with the entry or when stale (textures.cpp).
@@ -484,6 +486,8 @@ class TextureCache {
   // The replacement for `hash`, loaded and uploaded on first use; null when
   // no mod has one or its file was refused (logged once).
   Replacement* ReplacementFor(uint64_t hash, plume::RenderCommandList* list);
+  // Assigns `entry.replacement` and updates Replacement::refs in lockstep.
+  static void SetReplacement(Entry& entry, Replacement* replacement);
   // RequestReload, at the start of a frame.
   void ReloadMods();
   // Writes the entry's base level unless done this session. `hash` is the
