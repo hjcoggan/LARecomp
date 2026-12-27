@@ -1,0 +1,156 @@
+/// Pure integer/rule subset of src/gpu/mirror_view_rules.h.
+/// Class: 0=kLow, 1=kMid, 2=kHigh, 3=k1280, 4=k2560; other values use
+/// the C++ default (768). PhaseState: 0=kIdle, 1=kRedirect, 2=kPassThrough,
+/// 3=kSuppress. Route: 0=kMain, 1=kView, 2=kDrop.
+/// HudStamp: 0=kNone, 1=kPicture, 2=kClear.
+namespace mirror_view_rules
+
+@export("la_mview_max_width")
+pub fn la_mview_max_width(cls: u32) -> u32 {
+    if cls == 0 { return 384 }
+    if cls == 1 { return 512 }
+    if cls == 3 { return 1280 }
+    if cls == 4 { return 2560 }
+    768
+}
+
+@export("la_mview_cadence")
+pub fn la_mview_cadence(cls: u32) -> u32 {
+    if cls == 2 { return 1 } else { 2 }
+}
+
+@export("la_mview_auto_wanted")
+pub fn la_mview_auto_wanted(cls: u32) -> bool {
+    cls != 0
+}
+
+/// Bit 0 of flags: resolved_depth. Zero width or height holds nothing.
+@export("la_mview_held_bytes")
+pub fn la_mview_held_bytes(width: u32, height: u32, samples: u32, color_bytes: u32,
+                           depth_bytes: u32, flags: u32) -> u64 {
+    if width == 0 || height == 0 { return 0 }
+    let px = std.u64.wrapping_mul(width.to_u64(), height.to_u64())
+    let total = std.u64.wrapping_mul(
+        std.u64.wrapping_mul(px, samples.to_u64()),
+        std.u64.wrapping_add(color_bytes.to_u64(), depth_bytes.to_u64()))
+    let result = total
+    if samples > 1 {
+        result = std.u64.wrapping_add(result, std.u64.wrapping_mul(px, color_bytes.to_u64()))
+    }
+    if (flags & 1) != 0 {
+        result = std.u64.wrapping_add(result, std.u64.wrapping_mul(px, 4))
+    }
+    result
+}
+
+/// Flags: bit 0 = has_depth, bit 1 = planes_attached, bit 2 = view_assigned.
+@export("la_mview_route_draw")
+pub fn la_mview_route_draw(phase_state: u32, color_count: u32, color_fmt: u32,
+                           depth_fmt: u32, samples: u32, view_color_fmt: u32,
+                           view_depth_fmt: u32, view_samples: u32, flags: u32) -> u32 {
+    if phase_state != 1 { return 0 }
+    if color_count != 1 || (flags & 1) == 0 || (flags & 2) != 0 { return 2 }
+    if (flags & 4) != 0 &&
+        (view_color_fmt != color_fmt || view_depth_fmt != depth_fmt || view_samples != samples) {
+        return 2
+    }
+    1
+}
+
+/// Bit 0 of flags: capture_take. kMaxHeldMs = 100, kHitchHeldFrames = 7.
+@export("la_mview_picture_current")
+pub fn la_mview_picture_current(ms: u32, frames: u64, flags: u32) -> bool {
+    (flags & 1) != 0 || ms <= 100 || frames <= 7
+}
+
+/// Bits: 0 = whole, 1 = capture_take, 2 = rect_valid, 3 = stamp_wanted.
+@export("la_mview_hud_stamp_for")
+pub fn la_mview_hud_stamp_for(ms: u32, frames: u64, flags: u32) -> u32 {
+    if (flags & 4) == 0 || (flags & 8) == 0 { return 0 }
+    if (flags & 1) != 0 && ((flags & 2) != 0 || ms <= 100 || frames <= 7) { return 1 }
+    2
+}
+
+/// Bits: 0 = held, 1 = ever_wanted, 2 = capture_take. kIdleDropMs = 3000.
+@export("la_mview_should_drop")
+pub fn la_mview_should_drop(now_ms: i64, last_wanted_ms: i64, flags: u32) -> bool {
+    if (flags & 4) != 0 { return false }
+    if (flags & 1) == 0 { return false }
+    if (flags & 2) == 0 { return true }
+    std.i64.wrapping_sub(now_ms, last_wanted_ms) > 3000
+}
+
+test "class widths, cadence and auto" {
+    assert la_mview_max_width(0) == 384
+    assert la_mview_max_width(1) == 512
+    assert la_mview_max_width(2) == 768
+    assert la_mview_max_width(3) == 1280
+    assert la_mview_max_width(4) == 2560
+    assert la_mview_max_width(5) == 768
+    assert la_mview_max_width(0xFFFFFFFF) == 768
+    assert la_mview_cadence(2) == 1
+    for cls in 0u32..6 {
+        assert la_mview_cadence(cls) == if cls == 2 { 1 } else { 2 }
+        assert la_mview_auto_wanted(cls) == (cls != 0)
+    }
+}
+
+test "held bytes: zero size, samples and resolved depth" {
+    assert la_mview_held_bytes(0, 44, 1, 4, 4, 0) == 0
+    assert la_mview_held_bytes(229, 0, 1, 4, 4, 0) == 0
+    assert la_mview_held_bytes(229, 44, 1, 4, 4, 0) == 229 * 44 * 8
+    assert la_mview_held_bytes(229, 44, 1, 4, 4, 1) == 229 * 44 * 8 + 229 * 44 * 4
+    assert la_mview_held_bytes(229, 44, 4, 4, 4, 0) == 229 * 44 * 32 + 229 * 44 * 4
+    assert la_mview_held_bytes(229, 44, 4, 4, 4, 1) == 229 * 44 * 32 + 229 * 44 * 4 + 229 * 44 * 4
+    assert la_mview_held_bytes(2, 3, 2, 1, 2, 0) == 6 * 2 * 3 + 6 * 1
+    assert la_mview_held_bytes(2, 3, 2, 1, 2, 1) == 6 * 2 * 3 + 6 * 1 + 6 * 4
+    assert la_mview_held_bytes(2, 3, 0, 1, 2, 0) == 0
+}
+
+test "route draw across phase, shape and format mismatch" {
+    for phase in 0u32..5 {
+        assert la_mview_route_draw(phase, 1, 10, 20, 1, 10, 20, 1, 1) == if phase == 1 { 1 } else { 0 }
+    }
+    assert la_mview_route_draw(1, 0, 10, 20, 1, 10, 20, 1, 1) == 2
+    assert la_mview_route_draw(1, 2, 10, 20, 1, 10, 20, 1, 1) == 2
+    assert la_mview_route_draw(1, 1, 10, 20, 1, 10, 20, 1, 0) == 2
+    assert la_mview_route_draw(1, 1, 10, 20, 1, 10, 20, 1, 3) == 2
+    assert la_mview_route_draw(1, 1, 10, 20, 1, 11, 20, 1, 5) == 2
+    assert la_mview_route_draw(1, 1, 10, 20, 1, 10, 21, 1, 5) == 2
+    assert la_mview_route_draw(1, 1, 10, 20, 1, 10, 20, 2, 5) == 2
+    assert la_mview_route_draw(1, 1, 10, 20, 1, 99, 99, 99, 1) == 1
+    assert la_mview_route_draw(1, 1, 10, 20, 1, 10, 20, 1, 5) == 1
+}
+
+test "picture current boundaries" {
+    assert la_mview_picture_current(100, 100, 0)
+    assert !la_mview_picture_current(101, 100, 0)
+    assert la_mview_picture_current(101, 7, 0)
+    assert !la_mview_picture_current(101, 8, 0)
+    assert la_mview_picture_current(101, 8, 1)
+    assert la_mview_picture_current(0, 0, 0)
+}
+
+test "hud stamp needs rect and stamp, then whole and current" {
+    assert la_mview_hud_stamp_for(0, 0, 15) == 1
+    assert la_mview_hud_stamp_for(101, 8, 15) == 1
+    assert la_mview_hud_stamp_for(101, 8, 14) == 2
+    assert la_mview_hud_stamp_for(101, 8, 13) == 2
+    assert la_mview_hud_stamp_for(0, 0, 13) == 1
+    assert la_mview_hud_stamp_for(0, 0, 7) == 0
+    assert la_mview_hud_stamp_for(0, 0, 11) == 0
+    assert la_mview_hud_stamp_for(0, 0, 3) == 0
+}
+
+test "should drop only held, never wanted or idle over 3000" {
+    assert !la_mview_should_drop(3000, 0, 3)
+    assert la_mview_should_drop(3001, 0, 3)
+    assert la_mview_should_drop(0, 0, 1)
+    assert !la_mview_should_drop(3001, 0, 2)
+    assert !la_mview_should_drop(3001, 0, 7)
+    assert !la_mview_should_drop(3001, 0, 0)
+    assert !la_mview_should_drop(3001, 0, 5)
+    assert !la_mview_should_drop(0, 0, 3)
+    assert la_mview_should_drop(3002, 1, 3)
+    assert !la_mview_should_drop(3001, 1, 3)
+}

@@ -22,9 +22,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 #include "mirror_draws.h"
 #include "mirror_view_link.h"
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu::mirror_view {
 
@@ -151,6 +156,11 @@ inline constexpr double kMaxVerticalFov = 45.0;
 
 inline constexpr double PixelsPerDegree(Class c) { return c == Class::kHigh ? 10.0 : c == Class::kMid ? 7.0 : 5.0; }
 inline constexpr uint32_t MaxWidth(Class c) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_mview_max_width(uint32_t(c));
+  }
+#endif
   switch (c) {
     case Class::kLow: return 384;
     case Class::kMid: return 512;
@@ -159,7 +169,14 @@ inline constexpr uint32_t MaxWidth(Class c) {
     default: return 768;
   }
 }
-inline constexpr uint32_t Cadence(Class c) { return c == Class::kHigh ? 1u : 2u; }
+inline constexpr uint32_t Cadence(Class c) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_mview_cadence(uint32_t(c));
+  }
+#endif
+  return c == Class::kHigh ? 1u : 2u;
+}
 
 inline uint32_t RoundUp16(double v) { return uint32_t(std::ceil(v / 16.0)) * 16u; }
 
@@ -219,6 +236,10 @@ inline Plan PlanForField(Class c, double hfov_deg, double vfov_deg) {
 // The view holds multisampled colour and depth targets, a single-sample colour image for readers, and single-sample depth for depth-aware lookup.
 // Bytes per pixel are set by the host formats.
 inline uint64_t HeldBytes(const Plan& p, uint32_t samples, uint32_t colour_bytes, uint32_t depth_bytes, bool resolved_depth) {
+#ifdef LARECOMP_BLOOD
+  return la_mview_held_bytes(p.width, p.height, samples, colour_bytes, depth_bytes,
+                             uint32_t(resolved_depth));
+#endif
   if (!p.valid()) {
     return 0;
   }
@@ -443,6 +464,13 @@ enum class Route : uint8_t {
   kDrop,  // in a redirected phase and not drawable into the view: left out, counted, never drawn into the main target
 };
 inline Route RouteDraw(PhaseState state, const DrawFacts& f, const ViewFormats& view) {
+#ifdef LARECOMP_BLOOD
+  return Route(la_mview_route_draw(
+      uint32_t(state), f.color_count, f.color_format, f.depth_format, f.samples,
+      view.color_format, view.depth_format, view.samples,
+      uint32_t(f.has_depth) | (uint32_t(f.planes_attached) << 1) |
+          (uint32_t(view.assigned) << 2)));
+#endif
   if (state != PhaseState::kRedirect) {
     return Route::kMain;
   }
@@ -486,7 +514,14 @@ inline Plan PlanForPhase(Class c, double rect_w, double rect_h, const PhaseField
 }
 
 // Auto selects the policy for each graphics class. A debug override can force the shared view.
-inline constexpr bool AutoWanted(Class c) { return c != Class::kLow; }
+inline constexpr bool AutoWanted(Class c) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_mview_auto_wanted(uint32_t(c));
+  }
+#endif
+  return c != Class::kLow;
+}
 
 // ---------------------------------------------------------------------------
 // the view's life
@@ -505,7 +540,14 @@ class PictureAge {
       : ms_(ms), frames_(frames), capture_take_(capture_take) {}
   constexpr uint32_t Milliseconds() const { return ms_; }
   // The renderer can stall after the guest has already asked to hold the next update.
-  constexpr bool Current() const { return capture_take_ || ms_ <= kMaxHeldMs || frames_ <= kHitchHeldFrames; }
+  constexpr bool Current() const {
+#ifdef LARECOMP_BLOOD
+    if (!std::is_constant_evaluated()) {
+      return la_mview_picture_current(ms_, frames_, uint32_t(capture_take_));
+    }
+#endif
+    return capture_take_ || ms_ <= kMaxHeldMs || frames_ <= kHitchHeldFrames;
+  }
 
  private:
   uint32_t ms_;
@@ -522,6 +564,11 @@ struct Lifetime {
     last_wanted_ms = now_ms;
   }
   bool ShouldDrop(int64_t now_ms, bool capture_take) const {
+#ifdef LARECOMP_BLOOD
+    return la_mview_should_drop(now_ms, last_wanted_ms,
+                                uint32_t(held) | (uint32_t(ever_wanted) << 1) |
+                                    (uint32_t(capture_take) << 2));
+#endif
     return !capture_take && held && (!ever_wanted || now_ms - last_wanted_ms > kIdleDropMs);
   }
 };
