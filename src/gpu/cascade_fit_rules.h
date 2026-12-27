@@ -5,6 +5,11 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu::cascade_fit {
 
@@ -81,10 +86,22 @@ inline constexpr double kMinDepthViewCos = 0.998629535;  // 3 degrees, including
 inline constexpr double kHoldTurnChord = 0.070;  // just over four degrees
 
 inline double MotionBound(double travel, double cosine, double lever) {
+#ifdef LARECOMP_BLOOD
+  return la_cfit_motion_bound(travel, cosine, lever);
+#endif
   return travel + lever * std::sqrt(std::max(0.0, 2.0 - 2.0 * cosine));
 }
 
 inline double VisibleFar(const Pose& sample, const Pose& current, double depth, double stock_far) {
+#ifdef LARECOMP_BLOOD
+  return la_cfit_visible_far(sample.eye[0], sample.eye[1], sample.eye[2],
+                             sample.forward[0], sample.forward[1], sample.forward[2],
+                             sample.up[0], sample.up[1], sample.up[2],
+                             current.eye[0], current.eye[1], current.eye[2],
+                             current.forward[0], current.forward[1], current.forward[2],
+                             current.up[0], current.up[1], current.up[2],
+                             depth, stock_far);
+#endif
   const double travel = Length(Sub(sample.eye, current.eye));
   const double cosine = std::min(Dot(sample.forward, current.forward), Dot(sample.up, current.up));
   if (!(depth > 0 && depth < stock_far && travel <= kMaxDepthTravel && cosine >= kMinDepthViewCos)) {
@@ -95,6 +112,9 @@ inline double VisibleFar(const Pose& sample, const Pose& current, double depth, 
 }
 
 inline float SelectFar(float stock, float inner, double required, float previous) {
+#ifdef LARECOMP_BLOOD
+  return la_cfit_select_far(stock, inner, required, previous);
+#endif
   if (required >= stock) return stock;
   // Keep adjacent tiles distinct even if the farthest receiver fits in the near tiles.
   const double target = std::max(required, double(inner) + kFarStep);
@@ -104,6 +124,9 @@ inline float SelectFar(float stock, float inner, double required, float previous
 }
 
 inline double LinearDepth(float stored, const std::array<double, 4>& lens) {
+#ifdef LARECOMP_BLOOD
+  return la_cfit_linear_depth(stored, lens[0], lens[1], lens[2], lens[3]);
+#endif
   if (!(stored > 0.0f && stored <= 1.0f)) return 0.0;
   const double ndc = 1.0 - stored;
   const double den = lens[0] - ndc * lens[1];
@@ -117,6 +140,9 @@ struct Box {
   double texel = 0.0;
 };
 inline double FitMargin(double lever) {
+#ifdef LARECOMP_BLOOD
+  return la_cfit_fit_margin(lever);
+#endif
   return kOneFrameTravel + kHoldTurnChord * lever;
 }
 
@@ -133,12 +159,18 @@ inline Box Snap(const Sphere& sphere, const Basis& basis, uint32_t texels, doubl
 }
 
 inline bool HoldCovers(double travel, double cosine, double lever) {
+#ifdef LARECOMP_BLOOD
+  return la_cfit_hold_covers(travel, cosine, lever);
+#endif
   return MotionBound(travel, cosine, lever) <= FitMargin(lever);
 }
 
 // A copied guest cull plane takes the sphere if dot(n, center) + w >= -radius.
 // Plane normals need not have exact unit length.
 inline float PadPlane(const Vec& normal, float w, double margin) {
+#ifdef LARECOMP_BLOOD
+  return la_cfit_pad_plane(normal[0], normal[1], normal[2], w, margin);
+#endif
   return float(w + Length(normal) * margin);
 }
 

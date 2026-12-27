@@ -1,0 +1,51 @@
+/// Screen-space AO rate rules, matching src/gpu/ao_rate_rules.h.
+/// Flags pack the bools: bit 0 = cheap, bit 1 = low, bit 2 = ray_traced,
+/// bit 3 = external_depth (rotating grid); bit 0 = rotating, bit 1 = contact,
+/// bit 2 = contact_full (separate contact depth).
+namespace ao_rate_rules
+
+@export("la_ao_rate_rotating_grid")
+pub fn la_ao_rate_rotating_grid(flags: u32) -> bool {
+    (flags & 1) != 0 && (flags & 2) != 0 && (flags & 4) == 0 && (flags & 8) == 0
+}
+
+@export("la_ao_rate_separate_contact_depth")
+pub fn la_ao_rate_separate_contact_depth(flags: u32) -> bool {
+    (flags & 1) != 0 && (flags & 2) != 0 && (flags & 4) == 0
+}
+
+@export("la_ao_rate_grid_flags")
+pub fn la_ao_rate_grid_flags(phase: u32) -> u32 {
+    0x04000000 | (phase << 27)
+}
+
+test "rotating grid requires cheap and low without ray tracing or external depth" {
+    assert la_ao_rate_rotating_grid(3)
+    assert !la_ao_rate_rotating_grid(0)
+    assert !la_ao_rate_rotating_grid(1)
+    assert !la_ao_rate_rotating_grid(2)
+    assert !la_ao_rate_rotating_grid(7)
+    assert !la_ao_rate_rotating_grid(11)
+    assert !la_ao_rate_rotating_grid(15)
+    assert la_ao_rate_rotating_grid(0xFFFFFFF3)
+    assert !la_ao_rate_rotating_grid(0xFFFFFFF7)
+}
+
+test "separate contact depth needs rotating contact without full contact" {
+    assert la_ao_rate_separate_contact_depth(3)
+    assert !la_ao_rate_separate_contact_depth(0)
+    assert !la_ao_rate_separate_contact_depth(1)
+    assert !la_ao_rate_separate_contact_depth(2)
+    assert !la_ao_rate_separate_contact_depth(7)
+    assert la_ao_rate_separate_contact_depth(0xFFFFFFFB)
+}
+
+test "grid flags set the grid bit and shift the phase by 27" {
+    assert la_ao_rate_grid_flags(0) == 0x04000000
+    assert la_ao_rate_grid_flags(1) == 0x0C000000
+    assert la_ao_rate_grid_flags(2) == 0x14000000
+    assert la_ao_rate_grid_flags(3) == 0x1C000000
+    assert la_ao_rate_grid_flags(8) == 0x44000000
+    assert la_ao_rate_grid_flags(16) == 0x84000000
+    assert la_ao_rate_grid_flags(0xFFFFFFFF) == 0xFC000000
+}

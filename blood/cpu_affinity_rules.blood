@@ -1,0 +1,93 @@
+/// Lowest-numbered allowed CPUs, matching SelectFirstLogicalProcessors in
+/// cpu_affinity_rules.h. `allowed_lo` covers CPUs 0..63 and `allowed_hi`
+/// covers CPUs 64..127; `slots` is clamped to 128.
+namespace cpu_affinity_rules
+
+@export("la_cpu_select_first_mask")
+pub fn la_cpu_select_first_mask(
+    requested: u32, slots: u32, allowed_lo: u64, allowed_hi: u64,
+    mut out_lo: u64, mut out_hi: u64
+) -> u32 {
+    out_lo = 0
+    out_hi = 0
+    let limit = if slots < 128 { slots } else { 128 }
+    let selected: u32 = 0
+    let cpu: u32 = 0
+    while cpu < limit && selected < requested {
+        let allowed = if cpu < 64 {
+            (allowed_lo >> cpu) & 1 != 0
+        } else {
+            (allowed_hi >> (cpu - 64)) & 1 != 0
+        }
+        if allowed {
+            if cpu < 64 {
+                out_lo |= 1u64 << cpu
+            } else {
+                out_hi |= 1u64 << (cpu - 64)
+            }
+            selected += 1
+        }
+        cpu += 1
+    }
+    selected
+}
+
+test "zero requested or zero slots selects nothing and clears outputs" {
+    let lo: u64 = 0xffffffffffffffff
+    let hi: u64 = 0xffffffffffffffff
+    assert la_cpu_select_first_mask(0, 128, lo, hi, mut lo, mut hi) == 0
+    assert lo == 0 && hi == 0
+    lo = 0xffffffffffffffff
+    hi = 0xffffffffffffffff
+    assert la_cpu_select_first_mask(4, 0, lo, hi, mut lo, mut hi) == 0
+    assert lo == 0 && hi == 0
+}
+
+test "selects the lowest set bits across the 64-bit boundary" {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    assert la_cpu_select_first_mask(2, 128, 0b101, 0b11, mut lo, mut hi) == 2
+    assert lo == 0b101 && hi == 0
+    lo = 0
+    hi = 0
+    assert la_cpu_select_first_mask(3, 128, 0b101, 0b11, mut lo, mut hi) == 3
+    assert lo == 0b101 && hi == 0b01
+    lo = 0
+    hi = 0
+    assert la_cpu_select_first_mask(4, 128, 0b101, 0b11, mut lo, mut hi) == 4
+    assert lo == 0b101 && hi == 0b11
+}
+
+test "slots clamps to 128 and sparse masks are honoured" {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    assert la_cpu_select_first_mask(1, 129, 0, 1u64 << 63, mut lo, mut hi) == 1
+    assert lo == 0 && hi == 1u64 << 63
+    lo = 0
+    hi = 0
+    assert la_cpu_select_first_mask(2, 200, 1u64 << 63, 1, mut lo, mut hi) == 2
+    assert lo == 1u64 << 63 && hi == 1
+    lo = 0
+    hi = 0
+    assert la_cpu_select_first_mask(128, 128, 0xffffffffffffffff, 0xffffffffffffffff, mut lo, mut hi) == 128
+    assert lo == 0xffffffffffffffff && hi == 0xffffffffffffffff
+    lo = 0
+    hi = 0
+    assert la_cpu_select_first_mask(10, 64, 0, 0xffffffffffffffff, mut lo, mut hi) == 0
+    assert lo == 0 && hi == 0
+    lo = 0
+    hi = 0
+    assert la_cpu_select_first_mask(1, 65, 0, 1, mut lo, mut hi) == 1
+    assert lo == 0 && hi == 1
+}
+
+test "requested beyond available bits selects only available bits" {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    assert la_cpu_select_first_mask(10, 128, 0b11, 0, mut lo, mut hi) == 2
+    assert lo == 0b11 && hi == 0
+    lo = 0
+    hi = 0
+    assert la_cpu_select_first_mask(0xffffffff, 2, 0b11, 0, mut lo, mut hi) == 2
+    assert lo == 0b11 && hi == 0
+}

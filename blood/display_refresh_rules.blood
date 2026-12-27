@@ -1,0 +1,40 @@
+/// Display refresh selection and cache invalidation, matching display_refresh_rules.h.
+namespace display_refresh_rules
+
+/// Bit 0: Metal. Metal reads the swap chain; other backends read the window.
+@export("la_disp_refresh_select")
+pub fn la_disp_refresh_select(flags: u32, window_hz: u32, swap_chain_hz: u32) -> u32 {
+    if (flags & 1) != 0 { swap_chain_hz } else { window_hz }
+}
+
+/// Bit 0: the previous snapshot is valid. Poll when invalid or when the
+/// monitor or Hz differs from the previous snapshot.
+@export("la_disp_refresh_needs_poll")
+pub fn la_disp_refresh_needs_poll(
+    flags: u32, prev_monitor: u64, prev_hz: u32, new_monitor: u64, new_hz: u32
+) -> bool {
+    (flags & 1) == 0 || prev_monitor != new_monitor || prev_hz != new_hz
+}
+
+test "metal selects the swap chain and other backends select the window" {
+    for flags in 0u32..4 {
+        assert la_disp_refresh_select(flags, 60, 240) == if (flags & 1) != 0 { 240 } else { 60 }
+    }
+    assert la_disp_refresh_select(0, 0, 0) == 0
+    assert la_disp_refresh_select(1, 0, 0) == 0
+    assert la_disp_refresh_select(1, 60, 0) == 0
+    assert la_disp_refresh_select(0, 60, 0) == 60
+    assert la_disp_refresh_select(0xffffffff, 60, 240) == 240
+    assert la_disp_refresh_select(0xfffffffe, 60, 240) == 60
+}
+
+test "poll when invalid or when the snapshot changes" {
+    assert la_disp_refresh_needs_poll(0, 0, 0, 0, 0)
+    assert la_disp_refresh_needs_poll(0, 1, 60, 1, 60)
+    assert !la_disp_refresh_needs_poll(1, 1, 60, 1, 60)
+    assert la_disp_refresh_needs_poll(1, 1, 60, 2, 60)
+    assert la_disp_refresh_needs_poll(1, 1, 60, 1, 61)
+    assert la_disp_refresh_needs_poll(1, 1, 60, 2, 61)
+    assert !la_disp_refresh_needs_poll(3, 0xffffffffffffffff, 0xffffffff, 0xffffffffffffffff, 0xffffffff)
+    assert la_disp_refresh_needs_poll(2, 1, 60, 1, 60)
+}

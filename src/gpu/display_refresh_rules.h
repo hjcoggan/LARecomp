@@ -2,6 +2,10 @@
 
 #include <cstdint>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace mcla::gpu {
 
 struct DisplayRefreshRate {
@@ -26,7 +30,14 @@ class DisplayRefreshCache {
  public:
   template <typename ReadRate>
   DisplayRefreshRate Poll(DisplayRefreshSnapshot snapshot, ReadRate read_rate) {
-    if (!valid_ || snapshot.monitor != snapshot_.monitor || snapshot.hz != snapshot_.hz) {
+#ifdef LARECOMP_BLOOD
+    const bool needs_poll = la_disp_refresh_needs_poll(
+        uint32_t(valid_), uint64_t(snapshot_.monitor), snapshot_.hz,
+        uint64_t(snapshot.monitor), snapshot.hz);
+#else
+    const bool needs_poll = !valid_ || snapshot.monitor != snapshot_.monitor || snapshot.hz != snapshot_.hz;
+#endif
+    if (needs_poll) {
       rate_ = read_rate();
       snapshot_ = snapshot;
       valid_ = true;

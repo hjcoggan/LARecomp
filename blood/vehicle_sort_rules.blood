@@ -1,0 +1,134 @@
+/// Pure rule functions of `src/mc_engine/hooks/vehicle_sort_rules.h`.
+/// Slices lower to `(ptr, len)` in the C ABI, matching the header's
+/// `std::string` / `std::vector<uint32_t>` inputs without allocation.
+namespace vehicle_sort_rules
+
+/// `ModeFromValue`: only 1..6 keep their value; 0 and anything outside
+/// `1..kCount` fall back to the garage order (0).
+@export("la_vsort_mode_from_value")
+pub fn la_vsort_mode_from_value(value: i32) -> i32 {
+    if value > 0 && value < 7 { value } else { 0 }
+}
+
+/// `Next`: advance one mode, wrapping after `kType` (6) back to garage (0).
+/// Uses Euclidean modulo so negative or out-of-range inputs also land in
+/// `0..6` instead of the negative remainder C++ `%` would produce; valid
+/// modes `0..6` match `Next` exactly.
+@export("la_vsort_next_mode")
+pub fn la_vsort_next_mode(mode: i32) -> i32 {
+    let next = mode.to_i64() + 1
+    let r = next % 7
+    if r < 0 { (r + 7).to_i32() } else { r.to_i32() }
+}
+
+/// `Rating`: a NaN rating would break `std::sort`, so it becomes 0.0.
+/// `-0.0` and infinities pass through unchanged.
+@export("la_vsort_rating")
+pub fn la_vsort_rating(r: f32) -> f32 {
+    if r != r { 0.0 } else { r }
+}
+
+priv fn upper_ascii(c: u8) -> u8 {
+    if c >= 97 && c <= 122 { c - 32 } else { c }
+}
+
+/// `CompareNames`: ASCII case-insensitive, matching
+/// `std::toupper(static_cast<unsigned char>(c))` in the C locale.
+/// Bytes outside `a-z` (including high bytes) compare unchanged.
+@export("la_vsort_compare_names")
+pub fn la_vsort_compare_names(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ca = upper_ascii(a[i])
+        let cb = upper_ascii(b[i])
+        if ca != cb { return if ca < cb { -1 } else { 1 } }
+        i += 1
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// `SlotOfRow`: the slot a row shows; the row itself when the order
+/// does not cover it.
+@export("la_vsort_slot_of_row")
+pub fn la_vsort_slot_of_row(order: [u32], row: u32) -> u32 {
+    if row.to_u64() < order.len() { order[row.to_u64()] } else { row }
+}
+
+/// `RowOfSlot`: the row that shows a slot; the slot itself when the
+/// order does not cover it.
+@export("la_vsort_row_of_slot")
+pub fn la_vsort_row_of_slot(order: [u32], slot: u32) -> u32 {
+    let i: u64 = 0
+    while i < order.len() {
+        if order[i] == slot { return i.to_u32() }
+        i += 1
+    }
+    slot
+}
+
+test "mode from value clamps to garage outside 1..6" {
+    assert la_vsort_mode_from_value(0) == 0
+    assert la_vsort_mode_from_value(1) == 1
+    assert la_vsort_mode_from_value(6) == 6
+    assert la_vsort_mode_from_value(7) == 0
+    assert la_vsort_mode_from_value(-1) == 0
+    assert la_vsort_mode_from_value(99) == 0
+    assert la_vsort_mode_from_value(0x7fffffff) == 0
+    assert la_vsort_mode_from_value(-0x80000000) == 0
+}
+
+test "next mode wraps and handles out-of-range inputs" {
+    assert la_vsort_next_mode(0) == 1
+    assert la_vsort_next_mode(5) == 6
+    assert la_vsort_next_mode(6) == 0
+    assert la_vsort_next_mode(7) == 1
+    assert la_vsort_next_mode(-1) == 0
+    assert la_vsort_next_mode(-2) == 6
+    assert la_vsort_next_mode(-8) == 0
+    assert la_vsort_next_mode(0x7fffffff) == 2
+}
+
+test "rating only replaces NaN" {
+    assert la_vsort_rating(0.5) == 0.5
+    assert la_vsort_rating(-1.25) == -1.25
+    assert la_vsort_rating(f32.from_bits(0x7fc00000)) == 0.0
+    assert la_vsort_rating(f32.from_bits(0x80000000)).to_bits() == 0x80000000
+    assert la_vsort_rating(f32.from_bits(0x7f800000)).to_bits() == 0x7f800000
+    assert la_vsort_rating(f32.from_bits(0xff800000)).to_bits() == 0xff800000
+}
+
+test "compare names is ASCII case-insensitive with prefix rules" {
+    let empty: [u8; 0] = []
+    let a: [u8; 3] = [97, 98, 99]
+    let a_upper: [u8; 3] = [65, 66, 67]
+    let ab: [u8; 2] = [97, 98]
+    let abc: [u8; 3] = [97, 98, 99]
+    let abd: [u8; 3] = [97, 98, 100]
+    let z: [u8; 1] = [122]
+    let hi: [u8; 1] = [0xff]
+    assert la_vsort_compare_names(empty, empty) == 0
+    assert la_vsort_compare_names(empty, a) == -1
+    assert la_vsort_compare_names(a, empty) == 1
+    assert la_vsort_compare_names(a, a_upper) == 0
+    assert la_vsort_compare_names(ab, abc) == -1
+    assert la_vsort_compare_names(abc, ab) == 1
+    assert la_vsort_compare_names(abc, abd) == -1
+    assert la_vsort_compare_names(abd, abc) == 1
+    assert la_vsort_compare_names(z, hi) == -1
+    assert la_vsort_compare_names(hi, z) == 1
+}
+
+test "slot and row lookups fall back to the index itself" {
+    let order: [u32; 4] = [3, 2, 1, 0]
+    let empty: [u32; 0] = []
+    assert la_vsort_slot_of_row(order, 0) == 3
+    assert la_vsort_slot_of_row(order, 3) == 0
+    assert la_vsort_slot_of_row(order, 4) == 4
+    assert la_vsort_slot_of_row(order, 99) == 99
+    assert la_vsort_slot_of_row(empty, 7) == 7
+    assert la_vsort_row_of_slot(order, 3) == 0
+    assert la_vsort_row_of_slot(order, 0) == 3
+    assert la_vsort_row_of_slot(order, 7) == 7
+    assert la_vsort_row_of_slot(empty, 7) == 7
+}

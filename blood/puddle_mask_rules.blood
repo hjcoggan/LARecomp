@@ -1,0 +1,31 @@
+/// Puddle census selection, matching puddle_mask_rules.h.
+namespace puddle_mask_rules
+
+/// Bit 0: valid. Selected when at least 60% of texels are high.
+@export("la_puddle_census_selected")
+pub fn la_puddle_census_selected(texels: u64, high: u64, flags: u32) -> bool {
+    if (flags & 1) == 0 || texels == 0 { return false }
+    let threshold = (texels / 5) * 3 + ((texels % 5) * 3 + 4) / 5
+    high >= threshold
+}
+
+test "sixty percent threshold with exact rounding" {
+    assert !la_puddle_census_selected(0, 0, 1)
+    assert !la_puddle_census_selected(5, 2, 1)
+    assert la_puddle_census_selected(5, 3, 1)
+    assert !la_puddle_census_selected(1, 0, 1)
+    assert la_puddle_census_selected(1, 1, 1)
+    assert !la_puddle_census_selected(4, 2, 1)
+    assert la_puddle_census_selected(4, 3, 1)
+    assert !la_puddle_census_selected(6, 3, 1)
+    assert la_puddle_census_selected(6, 4, 1)
+    assert !la_puddle_census_selected(5, 3, 0)
+    assert !la_puddle_census_selected(5, 5, 0)
+}
+
+test "large counts do not overflow the threshold" {
+    assert la_puddle_census_selected(0xffffffffffffffffu64, 0xffffffffffffffffu64, 1)
+    assert !la_puddle_census_selected(0xffffffffffffffffu64, 0, 1)
+    assert la_puddle_census_selected(18446744073709551615u64, 11068046444225730969u64, 1)
+    assert !la_puddle_census_selected(18446744073709551615u64, 11068046444225730968u64, 1)
+}

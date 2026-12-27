@@ -1,0 +1,83 @@
+/// Shadow cascade motion guards and depth selection, matching cascade_fit_rules.h.
+namespace cascade_fit_rules
+
+priv fn length(x: f64, y: f64, z: f64) -> f64 {
+    (x * x + y * y + z * z).sqrt()
+}
+
+@export("la_cfit_motion_bound")
+pub fn la_cfit_motion_bound(travel: f64, cosine: f64, lever: f64) -> f64 {
+    let chord = 2.0 - 2.0 * cosine
+    let rotation = if chord > 0.0 { chord.sqrt() } else { 0.0 }
+    travel + lever * rotation
+}
+
+@export("la_cfit_visible_far")
+pub fn la_cfit_visible_far(
+    sx: f64, sy: f64, sz: f64, sfx: f64, sfy: f64, sfz: f64, sux: f64, suy: f64, suz: f64,
+    cx: f64, cy: f64, cz: f64, cfx: f64, cfy: f64, cfz: f64, cux: f64, cuy: f64, cuz: f64,
+    depth: f64, stock_far: f64
+) -> f64 {
+    let travel = length(sx - cx, sy - cy, sz - cz)
+    let forward = sfx * cfx + sfy * cfy + sfz * cfz
+    let up = sux * cux + suy * cuy + suz * cuz
+    // Preserve std::min's first operand when the comparison is unordered.
+    let cosine = if up < forward { up } else { forward }
+    if !(depth > 0.0 && depth < stock_far && travel <= 8.0 && cosine >= 0.998629535) { return stock_far }
+    let far = depth + 12.0 + 3.0 + la_cfit_motion_bound(travel, cosine, stock_far)
+    if far < stock_far { far } else { stock_far }
+}
+
+@export("la_cfit_select_far")
+pub fn la_cfit_select_far(stock: f32, inner: f32, required: f64, previous: f32) -> f32 {
+    if required >= stock.to_f64() { return stock }
+    let minimum = inner.to_f64() + 8.0
+    let target = if required < minimum { minimum } else { required }
+    let rounded = (target / 8.0).ceil() * 8.0
+    let band = if rounded < stock.to_f64() { rounded.to_f32() } else { stock }
+    if previous >= band && previous <= stock && previous - band <= 8.0 { return previous }
+    band
+}
+
+@export("la_cfit_linear_depth")
+pub fn la_cfit_linear_depth(stored: f32, l0: f64, l1: f64, l2: f64, l3: f64) -> f64 {
+    if !(stored > 0.0 && stored <= 1.0) { return 0.0 }
+    let ndc = 1.0 - stored.to_f64()
+    let den = l0 - ndc * l1
+    if den == 0.0 { return 0.0 }
+    let depth = (l2 - ndc * l3) / den
+    if depth > 0.0 && (depth.to_bits() & 0x7ff0000000000000) != 0x7ff0000000000000 { return depth }
+    0.0
+}
+
+@export("la_cfit_fit_margin")
+pub fn la_cfit_fit_margin(lever: f64) -> f64 {
+    3.0 + 0.070 * lever
+}
+
+@export("la_cfit_hold_covers")
+pub fn la_cfit_hold_covers(travel: f64, cosine: f64, lever: f64) -> bool {
+    la_cfit_motion_bound(travel, cosine, lever) <= la_cfit_fit_margin(lever)
+}
+
+@export("la_cfit_pad_plane")
+pub fn la_cfit_pad_plane(nx: f64, ny: f64, nz: f64, w: f32, margin: f64) -> f32 {
+    (w.to_f64() + length(nx, ny, nz) * margin).to_f32()
+}
+
+test "motion guard includes the exact hold boundary" {
+    assert la_cfit_motion_bound(1.0, 0.5, 4.0) == 5.0
+    assert la_cfit_fit_margin(0.0) == 3.0
+    assert la_cfit_hold_covers(3.0, 1.0, 0.0)
+    assert !la_cfit_hold_covers(4.0, 1.0, 0.0)
+    assert la_cfit_pad_plane(3.0, 4.0, 0.0, -1.0, 2.0) == 9.0
+}
+
+test "depth reconstruction and far band hysteresis" {
+    assert la_cfit_linear_depth(0.5, 2.0, 2.0, 5.0, 2.0) == 4.0
+    assert la_cfit_linear_depth(0.5, 1.0, 2.0, 5.0, 2.0) == 0.0
+    assert la_cfit_visible_far(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                               8.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 10.0, 100.0) == 33.0
+    assert la_cfit_select_far(100.0, 8.0, 16.1, 32.0) == 32.0
+    assert la_cfit_select_far(100.0, 8.0, 16.1, 40.0) == 24.0
+}

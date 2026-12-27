@@ -1,0 +1,103 @@
+/// Shutdown device, renderer and retained-window policy, matching shutdown_rules.h.
+namespace shutdown_rules
+
+/// Bits 0..2: skip_enabled, fast_exit, diagnostics.
+@export("la_shutdown_releases_device_at_exit")
+pub fn la_shutdown_releases_device_at_exit(flags: u32) -> bool {
+    (flags & 1) == 0 || (flags & 2) == 0 || (flags & 4) != 0
+}
+
+/// Bits 0..3: device_lost, skip_enabled, fast_exit, diagnostics.
+/// Returns 0=kOrderly, 1=kLeaveFinalObjects, 2=kRetainLostDevice.
+@export("la_shutdown_plan_device_teardown")
+pub fn la_shutdown_plan_device_teardown(flags: u32) -> u32 {
+    if (flags & 1) != 0 { return 2 }
+    if la_shutdown_releases_device_at_exit(flags >> 1) { 0 } else { 1 }
+}
+
+/// Bits 0..1: device_lost, autosaving.
+@export("la_shutdown_retain_renderer_at_exit")
+pub fn la_shutdown_retain_renderer_at_exit(flags: u32, admitted_work: u32) -> bool {
+    (flags & 1) != 0 || admitted_work != 0 || (flags & 2) != 0
+}
+
+/// Bit 0: writes_guest_records. Returns 1=kDriverCache, 2=kGuestRecords.
+@export("la_shutdown_pipeline_autosave_for")
+pub fn la_shutdown_pipeline_autosave_for(flags: u32) -> u32 {
+    if (flags & 1) != 0 { 2 } else { 1 }
+}
+
+@export("la_shutdown_can_save_guest_records")
+pub fn la_shutdown_can_save_guest_records(autosave: u32) -> bool {
+    autosave != 2
+}
+
+/// Input bits 0..3: device_lost, presentation_stopped, vulkan, interposed.
+/// Output bits 0..2: detach_latency, drain_queues, native_surface.
+@export("la_shutdown_plan_retained_window")
+pub fn la_shutdown_plan_retained_window(flags: u32) -> u32 {
+    let native_surface = (flags & 4) != 0 && (flags & 8) == 0
+    let stopped = (flags & 2) != 0
+    let detach_latency = stopped && ((flags & 1) != 0 || (flags & 4) != 0)
+    let drain_queues = stopped && (flags & 1) == 0 && native_surface
+    (if detach_latency { 1 } else { 0 }) |
+        (if drain_queues { 2 } else { 0 }) |
+        (if native_surface { 4 } else { 0 })
+}
+
+/// Plan bits 0..2: detach_latency, drain_queues, native_surface.
+/// Flags bits 0..1: latency_detached, queues_drained.
+@export("la_shutdown_can_release_swap_chain")
+pub fn la_shutdown_can_release_swap_chain(plan: u32, flags: u32) -> bool {
+    (plan & 1) != 0 && (plan & 4) != 0 && (flags & 1) != 0 &&
+        ((plan & 2) == 0 || (flags & 2) != 0)
+}
+
+test "device release requires the full fast-exit skip" {
+    for flags in 0u32..8 {
+        assert la_shutdown_releases_device_at_exit(flags) == (flags != 3)
+    }
+    assert !la_shutdown_releases_device_at_exit(3)
+    assert la_shutdown_releases_device_at_exit(7)
+}
+
+test "teardown plan retains a lost device first" {
+    for flags in 0u32..16 {
+        let expected = if (flags & 1) != 0 { 2 } else if flags == 6 || flags == 7 { 1 } else { 0 }
+        assert la_shutdown_plan_device_teardown(flags) == expected
+    }
+    assert la_shutdown_plan_device_teardown(1) == 2
+    assert la_shutdown_plan_device_teardown(6) == 1
+    assert la_shutdown_plan_device_teardown(7) == 2
+    assert la_shutdown_plan_device_teardown(0) == 0
+}
+
+test "renderer retention and autosave kinds" {
+    assert la_shutdown_retain_renderer_at_exit(0, 1)
+    assert la_shutdown_retain_renderer_at_exit(1, 0)
+    assert la_shutdown_retain_renderer_at_exit(2, 0)
+    assert !la_shutdown_retain_renderer_at_exit(0, 0)
+    assert la_shutdown_pipeline_autosave_for(0) == 1
+    assert la_shutdown_pipeline_autosave_for(1) == 2
+    assert la_shutdown_can_save_guest_records(0)
+    assert la_shutdown_can_save_guest_records(1)
+    assert !la_shutdown_can_save_guest_records(2)
+    assert la_shutdown_can_save_guest_records(3)
+}
+
+test "retained window plan and swap-chain release" {
+    assert la_shutdown_plan_retained_window(0) == 0
+    assert la_shutdown_plan_retained_window(4) == 4
+    assert la_shutdown_plan_retained_window(6) == 7
+    assert la_shutdown_plan_retained_window(3) == 1
+    assert la_shutdown_plan_retained_window(7) == 5
+    assert la_shutdown_plan_retained_window(14) == 1
+    assert la_shutdown_plan_retained_window(2) == 0
+    assert la_shutdown_can_release_swap_chain(5, 1)
+    assert !la_shutdown_can_release_swap_chain(5, 0)
+    assert !la_shutdown_can_release_swap_chain(1, 1)
+    assert !la_shutdown_can_release_swap_chain(4, 1)
+    assert la_shutdown_can_release_swap_chain(7, 3)
+    assert !la_shutdown_can_release_swap_chain(7, 1)
+    assert la_shutdown_can_release_swap_chain(7, 3)
+}

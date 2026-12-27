@@ -1,0 +1,102 @@
+/// Dual-hemisphere reflection rules, matching env_fallback_rules.h.
+namespace env_fallback_rules
+
+@export("la_env_pack_map_word")
+pub fn la_env_pack_map_word(slot: u32, hemisphere_size: u32) -> u32 {
+    if slot > 0xffff || hemisphere_size == 0 || hemisphere_size > 0xffff { return 0 }
+    (hemisphere_size << 16) | slot
+}
+
+// Preserve NaN and negative zero like std::clamp.
+priv fn saturate(value: f32) -> f32 {
+    if value < 0.0 { return 0.0 }
+    if value > 1.0 { return 1.0 }
+    value
+}
+
+@export("la_env_mip")
+pub fn la_env_mip(perceptual_roughness: f32) -> f32 {
+    saturate(perceptual_roughness) * 3.0
+}
+
+@export("la_env_level_matches")
+pub fn la_env_level_matches(written: u64, level_write: u64, complete: bool) -> bool {
+    written != 0 && level_write == written && complete
+}
+
+@export("la_env_smooth")
+pub fn la_env_smooth(lo: f32, hi: f32, value: f32) -> f32 {
+    let t = saturate((value - lo) / (hi - lo))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@export("la_env_dot3")
+pub fn la_env_dot3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    ax * bx + ay * by + az * bz
+}
+
+@export("la_env_direction")
+pub fn la_env_direction(px: f32, py: f32, pz: f32, rx: f32, ry: f32, rz: f32,
+                        ground_receiver: bool, mut out_x: f32, mut out_y: f32, mut out_z: f32) {
+    out_x = rx
+    out_y = ry
+    out_z = rz
+    if !ground_receiver || ry >= 0.35 { return }
+    let qx = px / 40.0
+    let qy = py / 40.0
+    let qz = pz / 40.0
+    let d2 = la_env_dot3(qx, qy, qz, qx, qy, qz)
+    if !(d2 < 1.0) { return }
+
+    // Fade the sphere exit towards the original ray near the rim and sky.
+    let b = la_env_dot3(qx, qy, qz, rx, ry, rz)
+    let exit = (b * b + (1.0 - d2)).sqrt() - b
+    let weight: f32 = (1.0 - la_env_smooth(0.5625, 1.0, d2)) * (1.0 - la_env_smooth(0.0, 0.35, ry))
+    let along_ray: f32 = 1.0 + weight * (exit - 1.0)
+    let x = qx * weight + rx * along_ray
+    let y = qy * weight + ry * along_ray
+    let z = qz * weight + rz * along_ray
+    let length = la_env_dot3(x, y, z, x, y, z).sqrt()
+    out_x = x / length
+    out_y = y / length
+    out_z = z / length
+}
+
+@export("la_env_rim_inset")
+pub fn la_env_rim_inset(mip: f32, hemisphere_size: f32) -> f32 {
+    4.0 * mip.exp2() / hemisphere_size
+}
+
+@export("la_env_right_weight")
+pub fn la_env_right_weight(z: f32, inset: f32) -> f32 {
+    la_env_smooth(-inset, inset, z)
+}
+
+test "map halves and complete captures" {
+    assert la_env_pack_map_word(0xffff, 0xffff) == 0xffffffff
+    assert la_env_pack_map_word(1, 0) == 0
+    assert la_env_pack_map_word(65536, 1) == 0
+    assert la_env_pack_map_word(0, 65536) == 0
+    assert la_env_level_matches(1, 1, true)
+    assert !la_env_level_matches(0, 0, true)
+    assert !la_env_level_matches(1, 2, true)
+    assert !la_env_level_matches(1, 1, false)
+}
+
+test "mip endpoints and hemisphere seam" {
+    assert la_env_mip(-1.0) == 0.0
+    assert la_env_mip(0.5) == 1.5
+    assert la_env_mip(2.0) == 3.0
+    assert la_env_right_weight(0.0, 0.25) == 0.5
+    assert la_env_smooth(0.0, 1.0, 0.25) == 0.15625
+}
+
+test "ground parallax stops at the proxy radius" {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let z: f32 = 0.0
+    la_env_direction(20.0, 0.0, 0.0, 0.0, 0.0, 1.0, true, mut x, mut y, mut z)
+    assert x == 0.5 && y == 0.0 && z > 0.86 && z < 0.87
+    la_env_direction(40.0, 0.0, 0.0, 0.0, 0.0, 1.0, true, mut x, mut y, mut z)
+    assert x == 0.0 && y == 0.0 && z == 1.0
+}

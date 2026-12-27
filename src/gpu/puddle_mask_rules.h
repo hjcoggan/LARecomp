@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <span>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace mcla::gpu::puddle_mask {
 
 enum class Fallback : size_t { kReplacement, kResolve, kUnsupported, kUnavailable, kCount };
@@ -42,7 +46,12 @@ struct Census {
   uint64_t texels = 0;
   uint64_t high = 0;
   bool valid = true;
-  bool Selected() const { return valid && texels != 0 && high >= (texels / 5) * 3 + ((texels % 5) * 3 + 4) / 5; }
+  bool Selected() const {
+#ifdef LARECOMP_BLOOD
+    return la_puddle_census_selected(texels, high, uint32_t(valid));
+#endif
+    return valid && texels != 0 && high >= (texels / 5) * 3 + ((texels % 5) * 3 + 4) / 5;
+  }
 };
 
 inline bool AddMip(Census& result, std::span<const uint8_t> rgba, uint32_t width, uint32_t height,

@@ -3,8 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 #include "env_hold_link.h"
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu {
 
@@ -37,6 +42,11 @@ inline constexpr float kProxyFadeStart = 0.75f;
 inline constexpr float kSkyFadeEnd = 0.35f;
 
 constexpr uint32_t PackMapWord(uint32_t slot, uint32_t hemisphere_size) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_env_pack_map_word(slot, hemisphere_size);
+  }
+#endif
   if (slot > 0xFFFFu || hemisphere_size == 0 || hemisphere_size > 0xFFFFu) {
     return 0;
   }
@@ -44,6 +54,9 @@ constexpr uint32_t PackMapWord(uint32_t slot, uint32_t hemisphere_size) {
 }
 
 inline float Mip(float perceptual_roughness) {
+#ifdef LARECOMP_BLOOD
+  return la_env_mip(perceptual_roughness);
+#endif
   return std::clamp(perceptual_roughness, 0.0f, 1.0f) * float(kLevels - 1);
 }
 
@@ -56,6 +69,11 @@ struct Vec2 {
 };
 
 constexpr bool LevelMatches(uint64_t written, uint64_t level_write, bool complete) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_env_level_matches(written, level_write, complete);
+  }
+#endif
   return written != 0 && level_write == written && complete;
 }
 
@@ -93,15 +111,29 @@ class ProbeFrame {
 };
 
 inline float Smooth(float lo, float hi, float value) {
+#ifdef LARECOMP_BLOOD
+  return la_env_smooth(lo, hi, value);
+#endif
   const float t = std::clamp((value - lo) / (hi - lo), 0.0f, 1.0f);
   return t * t * (3.0f - 2.0f * t);
 }
 
-inline float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline float Dot(Vec3 a, Vec3 b) {
+#ifdef LARECOMP_BLOOD
+  return la_env_dot3(a.x, a.y, a.z, b.x, b.y, b.z);
+#endif
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
 
 // Inside the sphere, take the forward exit. Fade back to a direction at
 // infinity for distant receivers and for reflected rays towards the sky.
 inline Vec3 Direction(Vec3 probe_to_receiver, Vec3 ray, bool ground_receiver) {
+#ifdef LARECOMP_BLOOD
+  Vec3 out{};
+  la_env_direction(probe_to_receiver.x, probe_to_receiver.y, probe_to_receiver.z,
+                   ray.x, ray.y, ray.z, ground_receiver, &out.x, &out.y, &out.z);
+  return out;
+#endif
   if (!ground_receiver || ray.y >= kSkyFadeEnd) {
     return ray;
   }
@@ -123,6 +155,9 @@ inline Vec3 Direction(Vec3 probe_to_receiver, Vec3 ray, bool ground_receiver) {
 }
 
 inline float RimInset(float mip, float hemisphere_size) {
+#ifdef LARECOMP_BLOOD
+  return la_env_rim_inset(mip, hemisphere_size);
+#endif
   return 4.0f * std::exp2(mip) / hemisphere_size;
 }
 
@@ -134,7 +169,12 @@ inline Vec2 AtlasUv(Vec3 ray, bool left, float inset) {
           0.5f - 0.5f * ray.y * limited_scale};
 }
 
-inline float RightWeight(float z, float inset) { return Smooth(-inset, inset, z); }
+inline float RightWeight(float z, float inset) {
+#ifdef LARECOMP_BLOOD
+  return la_env_right_weight(z, inset);
+#endif
+  return Smooth(-inset, inset, z);
+}
 
 }  // namespace env_fallback
 }  // namespace mcla::gpu

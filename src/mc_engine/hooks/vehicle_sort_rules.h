@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace vehicle_sort {
 
 // The Y button goes through these in this order.
@@ -31,10 +35,16 @@ inline constexpr const char* kLabels[] = {
 static_assert(sizeof(kLabels) / sizeof(kLabels[0]) == size_t(Mode::kCount));
 
 inline Mode ModeFromValue(int32_t value) {
+#ifdef LARECOMP_BLOOD
+    return Mode(la_vsort_mode_from_value(value));
+#endif
     return value > 0 && value < int32_t(Mode::kCount) ? Mode(value) : Mode::kGarage;
 }
 
 inline Mode Next(Mode mode) {
+#ifdef LARECOMP_BLOOD
+    return Mode(la_vsort_next_mode(int32_t(mode)));
+#endif
     return Mode((int32_t(mode) + 1) % int32_t(Mode::kCount));
 }
 
@@ -48,6 +58,10 @@ struct Car {
 };
 
 inline int CompareNames(const std::string& a, const std::string& b) {
+#ifdef LARECOMP_BLOOD
+    return la_vsort_compare_names(reinterpret_cast<const uint8_t*>(a.data()), a.size(),
+                                  reinterpret_cast<const uint8_t*>(b.data()), b.size());
+#endif
     const size_t n = std::min(a.size(), b.size());
     for (size_t i = 0; i < n; ++i) {
         const int ca = std::toupper(static_cast<unsigned char>(a[i]));
@@ -58,7 +72,12 @@ inline int CompareNames(const std::string& a, const std::string& b) {
 }
 
 // A NaN rating would break the ordering std::sort needs.
-inline float Rating(float r) { return r == r ? r : 0.0f; }
+inline float Rating(float r) {
+#ifdef LARECOMP_BLOOD
+    return la_vsort_rating(r);
+#endif
+    return r == r ? r : 0.0f;
+}
 
 // Row -> slot. A car is appended when bought, so a higher slot is a later buy.
 inline std::vector<uint32_t> Order(const std::vector<Car>& cars, Mode mode) {
@@ -94,11 +113,17 @@ inline std::vector<uint32_t> Order(const std::vector<Car>& cars, Mode mode) {
 
 // The slot a row shows; the row itself when the order does not cover it.
 inline uint32_t SlotOfRow(const std::vector<uint32_t>& order, uint32_t row) {
+#ifdef LARECOMP_BLOOD
+    return la_vsort_slot_of_row(order.data(), order.size(), row);
+#endif
     return row < order.size() ? order[row] : row;
 }
 
 // The row that shows a slot; the slot itself when the order does not cover it.
 inline uint32_t RowOfSlot(const std::vector<uint32_t>& order, uint32_t slot) {
+#ifdef LARECOMP_BLOOD
+    return la_vsort_row_of_slot(order.data(), order.size(), slot);
+#endif
     for (uint32_t row = 0; row < order.size(); ++row)
         if (order[row] == slot) return row;
     return slot;

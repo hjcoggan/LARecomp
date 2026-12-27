@@ -1,0 +1,73 @@
+/// Time-of-day pin rules, matching src/mc_engine/gameplay/time_of_day_rules.h.
+/// The C++ ResolvePin samples its clock and held-hour callbacks lazily; this
+/// pure form takes already-sampled values, so callers must sample (or pass
+/// dummy values) for the sources that ResolvePin would have read. The
+/// precedence and the -1.0f free-running result are identical.
+namespace time_of_day_rules
+
+/// Wrap into [0, 24) and clamp negatives to 0, matching
+/// `while (hour >= 24.0f) hour -= 24.0f; return hour < 0.0f ? 0.0f : hour;`
+/// for finite hours. Non-finite hours return 0.0f instead of looping
+/// forever (Inf) or propagating NaN, as the C++ loop would.
+@export("la_tod_normalize_hour")
+pub fn la_tod_normalize_hour(hour: f32) -> f32 {
+    if (hour.to_bits() & 0x7F800000) == 0x7F800000 { return 0.0 }
+    if hour < 0.0 { return 0.0 }
+    if hour < 24.0 { return hour }
+    // Subtract the largest multiple of 24, then halve the chunk down to 24.
+    // Bounded (~128 steps) and exact for every finite input.
+    let h = hour
+    let chunk: f32 = 24.0
+    while chunk * 2.0 <= h { chunk *= 2.0 }
+    while chunk >= 24.0 {
+        if h >= chunk { h -= chunk }
+        chunk /= 2.0
+    }
+    h
+}
+
+/// Resolve the pinned hour. flags bit 0 = hold. A negative clock hour means
+/// the real clock is disabled; without hold the result is -1.0f.
+@export("la_tod_resolve_pin_value")
+pub fn la_tod_resolve_pin_value(scene_milli: i32, shot_milli: i32, flags: u32,
+                               clock_hour: f32, held_hour: f32) -> f32 {
+    let requested = if scene_milli >= 0 { scene_milli } else { shot_milli }
+    let hour = if requested >= 0 {
+        requested.to_f32() / 1000.0
+    } else if clock_hour < 0.0 {
+        if (flags & 1) == 0 { return -1.0 }
+        held_hour
+    } else {
+        clock_hour
+    }
+    la_tod_normalize_hour(hour)
+}
+
+test "normalize wraps, clamps negatives, and guards non-finite hours" {
+    assert la_tod_normalize_hour(0.0) == 0.0
+    assert la_tod_normalize_hour(23.5) == 23.5
+    assert la_tod_normalize_hour(24.0) == 0.0
+    assert la_tod_normalize_hour(25.5) == 1.5
+    assert la_tod_normalize_hour(48.0) == 0.0
+    assert la_tod_normalize_hour(49.25) == 1.25
+    assert la_tod_normalize_hour(-1.0) == 0.0
+    assert la_tod_normalize_hour(-0.5) == 0.0
+    assert la_tod_normalize_hour(f32.NAN) == 0.0
+    assert la_tod_normalize_hour(f32.from_bits(0x7F800000)) == 0.0
+    assert la_tod_normalize_hour(f32.from_bits(0xFF800000)) == 0.0
+    assert la_tod_normalize_hour(1000000.0) == 16.0
+}
+
+test "resolve pin precedence matches ResolvePin" {
+    assert la_tod_resolve_pin_value(9000, 7000, 1, 11.0, 6.0) == 9.0
+    assert la_tod_resolve_pin_value(-1, 6500, 1, 11.0, 6.0) == 6.5
+    assert la_tod_resolve_pin_value(-1, -1, 1, 11.0, 6.0) == 11.0
+    assert la_tod_resolve_pin_value(-1, -1, 0, -1.0, 6.0) == -1.0
+    assert la_tod_resolve_pin_value(-1, -1, 1, -1.0, 6.0) == 6.0
+    assert la_tod_resolve_pin_value(0, 7000, 0, 11.0, 6.0) == 0.0
+    assert la_tod_resolve_pin_value(-1, 24000, 0, 11.0, 6.0) == 0.0
+    assert la_tod_resolve_pin_value(-1, -1, 1, -1.0, -0.5) == 0.0
+    assert la_tod_resolve_pin_value(-1, -1, 1, 25.5, 6.0) == 1.5
+    assert la_tod_resolve_pin_value(-1, -1, 1, f32.NAN, 6.0) == 0.0
+    assert la_tod_resolve_pin_value(-1, -1, 1, -1.0, f32.from_bits(0x7F800000)) == 0.0
+}
