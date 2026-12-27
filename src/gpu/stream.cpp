@@ -202,7 +202,12 @@ uint8_t* CommandStream::Writer::Begin(RecordType type, uint32_t payload_bytes) {
   uint64_t at = s.tail_;
   uint64_t offset = s.tail_offset_;  // at % capacity_
   const uint64_t pad = offset + size > s.capacity_ ? s.capacity_ - offset : 0;
-  if (!s.WaitForSpace(lock_, at + pad + size)) {
+  const uint64_t end = at + pad + size;
+  if (end - s.head_.load(std::memory_order_acquire) > s.capacity_) {
+    if (!s.WaitForSpaceSlow(lock_, end)) {
+      return nullptr;
+    }
+  } else if (s.stopped()) {
     return nullptr;
   }
   if (pad != 0) {
@@ -267,11 +272,8 @@ uint64_t CommandStream::Writer::Commit(Publication publication) {
   return sequence;
 }
 
-bool CommandStream::WaitForSpace(std::unique_lock<ProducerLock>& producer_lock, uint64_t end) {
+bool CommandStream::WaitForSpaceSlow(std::unique_lock<ProducerLock>& producer_lock, uint64_t end) {
   (void)producer_lock;  // held by the caller for the whole wait: producers are serialized
-  if (end - head_.load(std::memory_order_acquire) <= capacity_) {
-    return !stopped();
-  }
   const uint64_t start = cycles::Now();
   // Everything written so far must be visible, or the consumer could never
   // free the space this producer waits for.

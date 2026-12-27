@@ -79,6 +79,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <plume_render_interface.h>
@@ -408,7 +409,12 @@ class PresentPass {
   double display_aspect_ = 0.0;  // SetDisplayAspect
   double frame_aspect_ = 0.0;    // SetFrameAspect
   // What the log said last (a line when the route or the sizes change).
-  std::string reported_route_;
+  struct ReportedRoute {
+    uint32_t source_width, source_height, fit_width, fit_height;
+    uint32_t passes, output_width, output_height;
+    bool operator==(const ReportedRoute&) const = default;
+  };
+  std::optional<ReportedRoute> reported_route_;
   std::unique_ptr<plume::RenderTexture> ramp_texture_;
   std::unique_ptr<plume::RenderTextureView> ramp_view_;
   uint32_t ramp_slot_ = 0xFFFFFFFFu;

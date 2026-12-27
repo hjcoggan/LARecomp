@@ -199,7 +199,7 @@ static void ArmVinylReadbackWindow() {
 // racing (flags stay 0 when no vinyl work is queued).
 static bool TraceOn() {
     const bool on = larecomp::settings::vinyl_trace.Get();
-    larecomp::vinyl_trace::SetEnabled(on);
+    if (larecomp::vinyl_trace::Enabled() != on) larecomp::vinyl_trace::SetEnabled(on);
     return on;
 }
 
@@ -516,7 +516,7 @@ void Hook_CacheVinylPaint(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5, PPC
             TraceU8(static_cast<uint32_t>(r3.u64) + 1696));
     }
     static std::atomic_bool logged{false};
-    if (!logged.exchange(true)) {
+    if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
         LARECOMP_APP_INFO("[Vinyl] regen hook fired, wa=0x{:08X} paint=0x{:08X} tex=0x{:08X} player={}",
                           static_cast<uint32_t>(r3.u64), static_cast<uint32_t>(r4.u64),
                           static_cast<uint32_t>(r5.u64), static_cast<uint32_t>(r6.u64));

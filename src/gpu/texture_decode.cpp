@@ -742,6 +742,14 @@ void UntileKernel(const UntileArgs& a) {
         const uint32_t row_inner = yin[y & 31];
         uint8_t* dst = a.out + uint64_t(y - a.offset_y) * a.out_pitch +
                        uint64_t(x_lo - a.offset_x) * kBpb;
+        // A complete tile row has a fixed number of aligned runs. Give the compiler
+        // constant table indices and let it schedule independent loads together.
+        if (x_hi - x_lo == 32) {
+          for (uint32_t i = 0; i < 32; i += kRun) {
+            CopyRun<kRunBytes, kMode, kSimd>(dst + i * kBpb, tile + (xin[i] ^ row_inner));
+          }
+          continue;
+        }
         uint32_t x = x_lo;
         if constexpr (kRun > 1) {
           for (; x < x_hi && (x & (kRun - 1)) != 0; ++x, dst += kBpb) {

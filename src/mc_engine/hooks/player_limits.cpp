@@ -70,7 +70,8 @@ extern "C" REX_FUNC(sub_82388C88) {
     for (int i = 0; i < 4; ++i) WriteGuestF32(base, out_pos + 4u * i, out[i]);
     WriteGuestF32(base, ctx.r6.u32, out[3]);
 
-    if (!g_grid_extrapolated_logged.exchange(true, std::memory_order_relaxed))
+    if (!g_grid_extrapolated_logged.load(std::memory_order_relaxed) &&
+        !g_grid_extrapolated_logged.exchange(true, std::memory_order_relaxed))
         LARECOMP_APP_INFO("[player_limits] grid slot {} placed behind the {} the race defines",
                           index, count);
 }

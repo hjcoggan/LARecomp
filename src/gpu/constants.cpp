@@ -27,6 +27,16 @@ namespace mcla::gpu {
 
 namespace {
 
+// Fortified memcpy can leave an out-of-line call even for a single delta block.
+template <size_t Size>
+inline void CopyConstantBytes(void* dst, const void* src) {
+#if defined(__clang__) && __clang_major__ >= 11
+  __builtin_memcpy_inline(dst, src, Size);
+#else
+  std::memcpy(dst, src, Size);
+#endif
+}
+
 // RB_COLORCONTROL alpha_to_mask_offset0..3 of MCLA's colour passes: 3, 1, 0, 2.
 constexpr uint32_t kAlphaToMaskDithered = 0x87;
 // ... and of its depth pre-passes: 2, 2, 2, 2.
@@ -83,8 +93,8 @@ const ConstantBanks::Banks& ConstantBanks::Apply(const DrawView& view, Check* ch
     if (!count) return;
     for (uint32_t k = 0; k < count; ++k) {
       const uint32_t block = indices[k] % guest::kConstantBlocksPerBank;
-      std::memcpy(bank.data() + block * guest::kConstantBlockBytes,
-                  blocks + k * guest::kConstantBlockBytes, guest::kConstantBlockBytes);
+      CopyConstantBytes<guest::kConstantBlockBytes>(
+          bank.data() + block * guest::kConstantBlockBytes, blocks + k * guest::kConstantBlockBytes);
     }
     ++version;
   };
@@ -280,7 +290,7 @@ uint32_t FillSharedConstants(const XenosState& state, const ViewportInfo& viewpo
       c = scale;
     }
   } else {
-    std::memcpy(out.blend_premult_constant, state.blend_constant, sizeof(state.blend_constant));
+    CopyConstantBytes<sizeof(state.blend_constant)>(out.blend_premult_constant, state.blend_constant);
   }
   for (uint32_t i = 1; i < kColorTargetCount; ++i) {
     if (state.color[i].bound && state.color[i].exp_bias != 0) {

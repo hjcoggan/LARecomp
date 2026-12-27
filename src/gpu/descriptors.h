@@ -84,7 +84,11 @@ class BindlessHeap {
   // Records the layout transitions the heap's own textures still need (the
   // nulls, once). Call outside a render pass, before the first draw that binds
   // the sets.
-  void RecordPendingBarriers(plume::RenderCommandList* list);
+  void RecordPendingBarriers(plume::RenderCommandList* list) {
+    if (nulls_need_barrier_ && list) [[unlikely]] {
+      RecordNullBarriers(list);
+    }
+  }
 
   // Writes `view` of `texture` (already in SHADER_READ when it is sampled) into
   // a free slot. kInvalidBindlessSlot when every slot is taken.
@@ -109,6 +113,7 @@ class BindlessHeap {
   bool CreateNullTextures();
   bool CreateFallbackViews();
   bool CreateFixedSamplers();
+  void RecordNullBarriers(plume::RenderCommandList* list);
   void WriteNull(uint32_t slot, TextureDimension dimension);
 
   Device* device_ = nullptr;
@@ -121,7 +126,8 @@ class BindlessHeap {
   std::unique_ptr<plume::RenderTexture> null_textures_[kFirstAllocatableTextureSlot];
   std::unique_ptr<plume::RenderTextureView> null_views_[kFirstAllocatableTextureSlot];
   std::unique_ptr<plume::RenderSampler> fixed_samplers_[kFixedSamplerCount];
-  std::vector<uint32_t> free_texture_slots_;  // stack; back() is the next slot handed out
+  static_assert(kBindlessTextureCount - 1 <= UINT16_MAX);
+  std::vector<uint16_t> free_texture_slots_;  // Only valid indices, never kInvalidBindlessSlot.
   std::vector<uint8_t> slot_in_use_;          // per slot; catches a double release
   bool nulls_need_barrier_ = false;
   bool reported_full_ = false;

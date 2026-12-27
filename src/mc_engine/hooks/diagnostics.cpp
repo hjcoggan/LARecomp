@@ -656,9 +656,9 @@ void Hook_LzxDecompressPost(const PPCRegister& r1, PPCRegister& r3) {
 // pointer at +8, +24 is the read position and +28 the number of bytes the last refill put
 // in it, so a non-zero count means the buffer holds a file's bytes.
 void MCLA_StreamBufferProbe(PPCRegister& r3) {
-    if (!larecomp::settings::fxc_probe.Get()) return;
     const uint32_t stream = r3.u32;
     if (stream != 0x82860C18u && stream != 0x82860C40u) return;
+    if (!larecomp::settings::fxc_probe.Get()) return;
 
     const auto* base = larecomp::guest::Membase();
     if (!base) return;
@@ -694,7 +694,7 @@ void MCLA_StreamBufferProbe(PPCRegister& r3) {
 void MCLA_StartInputProbe() {
     if (!larecomp::settings::input_probe.Get()) return;
     static std::atomic<bool> started{false};
-    if (started.exchange(true)) return;
+    if (started.load(std::memory_order_relaxed) || started.exchange(true)) return;
     std::thread([] {
         struct Seen {
             uint32_t status = 0xFFFFFFFFu;

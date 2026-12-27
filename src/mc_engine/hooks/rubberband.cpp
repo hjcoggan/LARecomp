@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -116,7 +116,7 @@ void DumpRubberBandTuning() {
 // Which fields each scale drives. `throttle` marks the normalised 0..1 fields,
 // which are not pushed past 1.0 when scaling up.
 struct RubberBandScale {
-    const char* cvar;
+    const rex::Setting<double>& setting;
     uint32_t offsets[4];  // 0-terminated
     bool throttle;
     // Scales multiply the loaded value and are neutral at 1.0. Absolute knobs
@@ -127,13 +127,13 @@ struct RubberBandScale {
 };
 
 static constexpr RubberBandScale kRubberBandScales[] = {
-    {"rubberband_catchup_scale",      {0, 28, 60, 68}, true,  false},  // *MaxThrottle
-    {"rubberband_holdback_scale",     {16, 0, 0, 0},   true,  false},  // MinThrottle
-    {"rubberband_distance_scale",     {8, 12, 20, 24}, false, false},  // *Dist bands
-    {"rubberband_shortcut_scale",     {40, 0, 0, 0},   false, false},  // DistBehindBeforeTakingShortcuts
-    {"rubberband_nitro_start_dist",   {44, 0, 0, 0},   false, true},   // UseNitroMinDistFromStart
-    {"rubberband_nitro_finish_scale", {48, 0, 0, 0},   false, false},  // UseNitroMinDistFromFinish
-    {"rubberband_nitro_behind_scale", {52, 56, 0, 0},  false, false},  // *MinDistBehindPlayer
+    {larecomp::settings::rubberband_catchup_scale,      {0, 28, 60, 68}, true,  false},  // *MaxThrottle
+    {larecomp::settings::rubberband_holdback_scale,     {16, 0, 0, 0},   true,  false},  // MinThrottle
+    {larecomp::settings::rubberband_distance_scale,     {8, 12, 20, 24}, false, false},  // *Dist bands
+    {larecomp::settings::rubberband_shortcut_scale,     {40, 0, 0, 0},   false, false},  // DistBehindBeforeTakingShortcuts
+    {larecomp::settings::rubberband_nitro_start_dist,   {44, 0, 0, 0},   false, true},   // UseNitroMinDistFromStart
+    {larecomp::settings::rubberband_nitro_finish_scale, {48, 0, 0, 0},   false, false},  // UseNitroMinDistFromFinish
+    {larecomp::settings::rubberband_nitro_behind_scale, {52, 56, 0, 0},  false, false},  // *MinDistBehindPlayer
 };
 
 static bool RubberBandGroupNeutral(const RubberBandScale& g, double v) {
@@ -163,10 +163,9 @@ static constexpr size_t RubberBandFieldTotal() {
 static constexpr uint32_t kRubberBandLevelField = 60u;
 
 void ApplyRubberBandLevel() {
-    int want = int(std::strtol(larecomp::cvar::GetFlagByName("rubberband_level").c_str(),
-                               nullptr, 10));
+    int want = larecomp::settings::rubberband_level.Get();
     if (want < 0) {
-        const double pct = std::strtod(larecomp::cvar::GetFlagByName("ai_difficulty").c_str(), nullptr);
+        const double pct = larecomp::settings::ai_difficulty.Get();
         if (pct >= 0.0) want = int(pct / 10.0 + 0.5);
     }
     SetRubberBandLevelOption(want);
@@ -190,8 +189,7 @@ void ApplyRubberBandScales() {
     double scale[std::size(kRubberBandScales)];
     bool neutral = true;
     for (size_t g = 0; g < std::size(kRubberBandScales); ++g) {
-        scale[g] = std::strtod(larecomp::cvar::GetFlagByName(kRubberBandScales[g].cvar).c_str(),
-                               nullptr);
+        scale[g] = kRubberBandScales[g].setting.Get();
         if (!RubberBandGroupNeutral(kRubberBandScales[g], scale[g])) neutral = false;
     }
 
@@ -278,7 +276,7 @@ void ApplyRubberBandScales() {
             if (RubberBandGroupNeutral(grp, scale[g])) continue;
             char buf[96];
             std::snprintf(buf, sizeof(buf), "%s%s %s%g", what.empty() ? "" : ", ",
-                          grp.cvar + 11,  // skip "rubberband_"
+                          grp.setting.GetName().c_str() + sizeof("larecomp.rubberband_") - 1,
                           grp.absolute ? "= " : "x", scale[g]);
             what += buf;
         }
@@ -303,16 +301,16 @@ void ApplyRubberBandLive() {
     // +53 is set at the end of SetupRace, +52 is the system's enable flag.
     if (base[mgr + 53] == 0 || base[mgr + 52] == 0) return;
 
-    const int forced = int(std::strtol(larecomp::cvar::GetFlagByName("rubberband_level").c_str(),
-                                       nullptr, 10));
-    const double pct = forced >= 0 ? -1.0
-        : std::strtod(larecomp::cvar::GetFlagByName("ai_difficulty").c_str(), nullptr);
+    const int forced = larecomp::settings::rubberband_level.Get();
+    const double pct = forced >= 0 ? -1.0 : larecomp::settings::ai_difficulty.Get();
     int want = forced;
     if (want < 0 && pct >= 0.0) want = int(std::fmin(pct, 100.0) / 10.0 + 0.5);
     if (want > 10) want = 10;
-    if (want >= 0 && ReadGuestU32(base, mgr + kRubberBandLevelField) != uint32_t(want))
-        WriteGuestU32(base, mgr + kRubberBandLevelField, uint32_t(want));
-    const uint32_t level = ReadGuestU32(base, mgr + kRubberBandLevelField);
+    uint32_t level = ReadGuestU32(base, mgr + kRubberBandLevelField);
+    if (want >= 0 && level != uint32_t(want)) {
+        level = uint32_t(want);
+        WriteGuestU32(base, mgr + kRubberBandLevelField, level);
+    }
     if (level > 10) return;
     // Levels past the game's last: the per-level ramp of each scalar field,
     // (level 10 - level 0) / 10, carried on. 150% = 5 levels beyond, 200% = 10.
@@ -332,6 +330,9 @@ void ApplyRubberBandLive() {
         if (ReadGuestU32(base, entry + 8) != 2) continue;  // AI only
         const uint32_t racer = ReadGuestU32(base, entry + 12);
         if (racer < 0x10000u || racer >= 0xA0000000u) continue;
+        // Most racers already have this tune. Keep selective writes for changed words.
+        if (beyond == 0.0 && std::memcmp(base + src, base + racer + 412, kRubberBandStride) == 0)
+            continue;
         for (uint32_t o = 0; o < kRubberBandStride; o += 4) {
             if (beyond > 0.0 && o < 76u) {
                 // Scalar floats only; the two 8-float offset arrays stay level 10.
@@ -354,7 +355,7 @@ void ApplyRubberBandLive() {
 }
 
 static bool DifficultyPresetOriginal() {
-    return larecomp::cvar::GetFlagByName("difficulty_preset") == "original";
+    return larecomp::settings::difficulty_preset.Get() == "original";
 }
 
 namespace {

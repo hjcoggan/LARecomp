@@ -191,7 +191,8 @@ void CountCallbackGap() {
 
 // The closing line of the dropout counter; once, from any thread.
 void LogAudioDropoutSummary() {
-    if (g_summary_logged.exchange(true) || !g_session.counting.load(std::memory_order_relaxed)) {
+    if (g_summary_logged.load(std::memory_order_relaxed) || g_summary_logged.exchange(true) ||
+        !g_session.counting.load(std::memory_order_relaxed)) {
         return;
     }
     const uint64_t gaps = g_session.gaps.load(std::memory_order_relaxed);

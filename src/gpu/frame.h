@@ -142,14 +142,14 @@ class FrameRing {
   template <typename T>
   void Retire(std::unique_ptr<T> object) {
     if (object) {
-      retired_.push_back({next_serial_, std::make_unique<Holder<T>>(std::move(object))});
+      retired_.push_back({next_serial_, Erase(std::move(object))});
     }
   }
 
   // Runs `action` once every use recorded so far has completed on the GPU.
   void RetireAction(std::function<void()> action) {
     if (action) {
-      retired_.push_back({next_serial_, std::make_unique<Action>(std::move(action))});
+      retired_.push_back({next_serial_, Erase(std::make_unique<Action>(std::move(action)))});
     }
   }
 
@@ -163,22 +163,23 @@ class FrameRing {
 
  private:
   friend struct EdramTargetFailureTest;  // drains the retirements without a device
-  struct RetiredObject {
-    virtual ~RetiredObject() = default;
-  };
+  // Keep ownership in the deque without a separate heap-allocated holder per object.
+  using RetiredObject = std::unique_ptr<const volatile void, void (*)(const volatile void*)>;
   template <typename T>
-  struct Holder final : RetiredObject {
-    explicit Holder(std::unique_ptr<T> o) : object(std::move(o)) {}
-    std::unique_ptr<T> object;
-  };
-  struct Action final : RetiredObject {
+  static RetiredObject Erase(std::unique_ptr<T> object) {
+    using Pointer = typename std::unique_ptr<T>::pointer;
+    return RetiredObject(object.release(), [](const volatile void* p) {
+      std::default_delete<T>{}(static_cast<Pointer>(const_cast<void*>(p)));
+    });
+  }
+  struct Action {
     explicit Action(std::function<void()> f) : run(std::move(f)) {}
-    ~Action() override { run(); }
+    ~Action() { run(); }
     std::function<void()> run;
   };
   struct Retirement {
     uint64_t serial;
-    std::unique_ptr<RetiredObject> object;
+    RetiredObject object;
   };
   struct Slot {
 #if defined(LARECOMP_GPU_HAS_METAL)

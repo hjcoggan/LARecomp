@@ -8,9 +8,7 @@
 #include "settings/immortal.h"
 #include <rex/kernel/title_runtime.h>
 #include <cstdint>
-#include <cstdlib>
 #include <mutex>
-#include <string>
 
 #include "ambient_density.h"
 #include "hooks.h"
@@ -30,15 +28,19 @@ constexpr uint32_t kSignalsAllRed = 0x8282E91C;
 constexpr uint32_t kSignalsAmber = 0x8282E920;
 constexpr uint32_t kSignalsGreen = 0x8282E924;
 
+scenery::SignalPhase ReadSceneSignalPhase(double t, uint32_t controller, const uint8_t* base,
+                                         float amber, float green) {
+    // The controller counts its approaches at +148.
+    const uint32_t approaches = (uint32_t(base[controller + 148]) << 8) | base[controller + 149];
+    const double interval = static_cast<double>(ReadGuestF32(base, kSignalsAllRed)) + amber + green;
+    return scenery::SignalsAt(t, approaches, interval);
+}
+
 scenery::SignalPhase ReadSceneSignalPhase(double t, uint32_t controller) {
     const uint8_t* base = larecomp::guest::Membase();
     if (!base) return {};
-    // The controller counts its approaches at +148. The timing globals are the
-    // stock all-red, amber and green durations used by its update and draw code.
-    const uint32_t approaches = (uint32_t(base[controller + 148]) << 8) | base[controller + 149];
-    const double interval = static_cast<double>(ReadGuestF32(base, kSignalsAllRed)) +
-                            ReadGuestF32(base, kSignalsAmber) + ReadGuestF32(base, kSignalsGreen);
-    return scenery::SignalsAt(t, approaches, interval);
+    return ReadSceneSignalPhase(t, controller, base, ReadGuestF32(base, kSignalsAmber),
+                                ReadGuestF32(base, kSignalsGreen));
 }
 
 }  // namespace
@@ -91,9 +93,9 @@ void SignalGlow(PPCRegister& controller, PPCRegister& approach, PPCRegister& res
     if (t < 0.0) return;
     const uint8_t* base = larecomp::guest::Membase();
     if (!base) return;
-    const auto phase = ReadSceneSignalPhase(t, controller.u32);
     const float green = ReadGuestF32(base, kSignalsGreen);
     const float amber = ReadGuestF32(base, kSignalsAmber);
+    const auto phase = ReadSceneSignalPhase(t, controller.u32, base, amber, green);
     const bool active = approach.u32 == phase.approach;
     const uint32_t mode = ReadGuestU32(base, 0x8286D8E4);
     const bool all_green = mode && base[mode + 0x64234] != 0;
@@ -358,7 +360,7 @@ static constexpr uint32_t kFragTuneBreakLimit = 32u;          // BreakingFrameRa
 
 struct FragTuneField {
     uint32_t offset;
-    const char* cvar;
+    const rex::Setting<double>& setting;
     const char* label;
     float stock = 0.0f;   // last value seen while the cvar was 0
     bool have_stock = false;
@@ -367,8 +369,8 @@ struct FragTuneField {
 };
 
 static FragTuneField g_frag_tune[] = {
-    {kFragTuneDrawDist,   "global_max_draw_distance",  "GlobalMaxDrawingDistance"},
-    {kFragTuneBreakLimit, "breaking_frame_rate_limit", "BreakingFrameRateLimit"},
+    {kFragTuneDrawDist,   larecomp::settings::global_max_draw_distance, "GlobalMaxDrawingDistance"},
+    {kFragTuneBreakLimit, larecomp::settings::breaking_frame_rate_limit, "BreakingFrameRateLimit"},
 };
 
 void ApplyFragTuneOverrides() {
@@ -380,7 +382,7 @@ void ApplyFragTuneOverrides() {
     if (obj == 0) return;
 
     for (auto& f : g_frag_tune) {
-        const double want = std::strtod(larecomp::cvar::GetFlagByName(f.cvar).c_str(), nullptr);
+        const double want = f.setting.GetPending();
 
         if (!(want > 0.0)) {
             // Auto: track whatever the tune file left there, and put it back once

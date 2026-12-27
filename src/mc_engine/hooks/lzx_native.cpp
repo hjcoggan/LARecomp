@@ -142,8 +142,12 @@ std::atomic<uint64_t> g_native_ns{0};
 std::atomic<uint64_t> g_native_in{0};
 std::atomic<uint64_t> g_native_out{0};
 std::atomic<uint64_t> g_streams_native{0};
-std::atomic<uint64_t> g_streams_checked{0};
 std::atomic<int64_t> g_last_stats_ns{0};
+
+// These flags only suppress duplicate logs. No data is published through them.
+bool ClaimLog(std::atomic<bool>& logged) {
+    return !logged.load(std::memory_order_relaxed) && !logged.exchange(true);
+}
 
 bool Enabled() {
     static const bool enabled = larecomp::settings::lzx_native.Get();
@@ -162,8 +166,7 @@ Slot* FindSlot(uint32_t key) {
     return nullptr;
 }
 
-Slot* FindOrAddSlot(uint32_t key) {
-    if (Slot* s = FindSlot(key)) return s;
+Slot* AddMissingSlot(uint32_t key) {
     std::lock_guard<std::mutex> lock(g_slot_mutex);
     if (Slot* s = FindSlot(key)) return s;
     for (Slot& s : g_slots) {
@@ -268,7 +271,7 @@ extern "C" REX_FUNC(rex_sub_8244FEF8) {
     if (s) s->mode = Mode::kInactive;
 
     if (!Enabled()) {
-        if (!g_logged_start.exchange(true)) {
+        if (ClaimLog(g_logged_start)) {
             LARECOMP_APP_INFO("[LZX] native decoding is off (lzx_native = false): the recompiled XMemDecompressStream "
                               "does all resource decompression");
         }
@@ -282,7 +285,7 @@ extern "C" REX_FUNC(rex_sub_8244FEF8) {
     if (!RangeOk(gctx, 64)) return;
     const uint8_t* g = HostPtr(base, gctx);
     if (LoadBe32(g + 4) != 1 || LoadBe32(g + 24) != lzx_native::kWindowSize || LoadBe32(g + 28) != lzx_native::kWindowMask) {
-        if (!g_logged_refusal.exchange(true)) {
+        if (ClaimLog(g_logged_refusal)) {
             LARECOMP_APP_ERROR("[LZX] a decompression context is not the one expected (type {}, window {:#x}, mask {:#x}): "
                                "its streams stay on the recompiled decoder",
                                LoadBe32(g + 4), LoadBe32(g + 24), LoadBe32(g + 28));
@@ -290,7 +293,7 @@ extern "C" REX_FUNC(rex_sub_8244FEF8) {
         return;
     }
 
-    s = FindOrAddSlot(gctx);
+    if (!s) s = AddMissingSlot(gctx);
     if (!s) return;
     s->chunks->Reset();
     s->calls = 0;
@@ -299,10 +302,8 @@ extern "C" REX_FUNC(rex_sub_8244FEF8) {
     s->mode = trusted ? Mode::kNative : Mode::kChecked;
     if (trusted) {
         g_streams_native.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        g_streams_checked.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!g_logged_start.exchange(true)) {
+    if (ClaimLog(g_logged_start)) {
         LARECOMP_APP_INFO("[LZX] native LZX decoder on: streams are checked against the recompiled decoder until {} calls "
                           "from {} finished streams match{}",
                           kTrustCalls, kTrustStreams, CheckAll() ? " (lzx_native_check_all: every stream stays checked)" : "");

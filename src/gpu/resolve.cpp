@@ -369,6 +369,7 @@ void ResolveCache::Shutdown() {
   }
   products_.clear();
   active_by_image_.clear();
+  active_page_counts_.fill(0);
   regions_.Clear();
   region_owners_.clear();
   pipelines_.clear();
@@ -464,6 +465,7 @@ void ResolveCache::Deactivate(Product& p) {
     env_hold::g_ready_renderer.store(0, std::memory_order_release);
   }
   p.active = false;
+  --active_page_counts_[PageBucket(p.key.base_page)];
   if (p.sun_atlas) {
     cascade_schedule::atlas_ready_scale.store(0, std::memory_order_release);
     p.sun_atlas = false;
@@ -531,6 +533,9 @@ void ResolveCache::DrainInvalidations() {
 }
 
 ResolveCache::Product* ResolveCache::FindImage(const TextureKey& key) {
+  if (!active_page_counts_[PageBucket(key.base_page)]) {
+    return nullptr;
+  }
   const auto it = products_.find(key);
   if (it != products_.end() && it->second->active) {
     return it->second.get();
@@ -1072,6 +1077,7 @@ ResolveCache::Product* ResolveCache::Activate(const TextureKey& key, plume::Rend
                   p->ranges[0][1], p->ranges[1][0], p->ranges[1][1]);
     }
     p->active = true;
+    ++active_page_counts_[PageBucket(p->key.base_page)];
     IndexRanges(*p);
     active_by_image_[ImageKey(p->key)] = p;
     // A CPU write into these bytes from now on deactivates the product.

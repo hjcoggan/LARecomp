@@ -84,7 +84,7 @@ class CommandStream {
   // (a std::mutex release is a second locked instruction, which also waits for
   // the stores of the record just written to reach the cache). A thread that
   // finds it taken spins on plain loads, then gives its core away, then sleeps
-  // a millisecond at a time: the holder can be blocked in WaitForSpace for as
+  // a millisecond at a time: the holder can be blocked in WaitForSpaceSlow for as
   // long as the render thread is behind.
   class ProducerLock {
    public:
@@ -165,7 +165,7 @@ class CommandStream {
   uint64_t bytes_written() const { return bytes_written_.load(std::memory_order_relaxed); }
 
  private:
-  bool WaitForSpace(std::unique_lock<ProducerLock>& producer_lock, uint64_t end);
+  bool WaitForSpaceSlow(std::unique_lock<ProducerLock>& producer_lock, uint64_t end);
   void Publish(uint64_t tail);
   void WakeConsumer();
   bool WaitForWork(std::chrono::milliseconds timeout, bool spin, int64_t present_due);

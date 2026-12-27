@@ -146,7 +146,8 @@ void OwnedCarsUi_826A72E8(PPCRegister& r21) {
     const uint32_t names = g_names.load(std::memory_order_relaxed);
     if (!names) return;
     r21.u64 = names + 80;
-    if (!g_names_seen.exchange(true, std::memory_order_relaxed))
+    if (!g_names_seen.load(std::memory_order_relaxed) &&
+        !g_names_seen.exchange(true, std::memory_order_relaxed))
         LARECOMP_APP_INFO("[owned-cars-ui] owned vehicle names listed into the block of their own");
 }
 

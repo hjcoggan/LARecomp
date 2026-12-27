@@ -71,7 +71,7 @@ bool BindlessHeap::Initialize(Device& device, FrameRing& frames) {
   free_texture_slots_.reserve(kBindlessTextureCount - kFirstAllocatableTextureSlot);
   for (uint32_t slot = kBindlessTextureCount; slot-- > kFirstAllocatableTextureSlot;) {
     WriteNull(slot, TextureDimension::k2D);
-    free_texture_slots_.push_back(slot);
+    free_texture_slots_.push_back(static_cast<uint16_t>(slot));
   }
   slot_in_use_.assign(kBindlessTextureCount, 0);
   for (uint32_t slot = 0; slot < kFirstAllocatableTextureSlot; ++slot) {
@@ -245,10 +245,7 @@ void BindlessHeap::WriteNull(uint32_t slot, TextureDimension dimension) {
                            null_views_[i].get());
 }
 
-void BindlessHeap::RecordPendingBarriers(plume::RenderCommandList* list) {
-  if (!nulls_need_barrier_ || !list) {
-    return;
-  }
+void BindlessHeap::RecordNullBarriers(plume::RenderCommandList* list) {
   plume::RenderTextureBarrier barriers[kFirstAllocatableTextureSlot];
   for (size_t i = 0; i < kFirstAllocatableTextureSlot; ++i) {
     barriers[i] = plume::RenderTextureBarrier(null_textures_[i].get(),
@@ -312,7 +309,7 @@ void BindlessHeap::ReleaseTexture(uint32_t slot, TextureDimension dimension) {
   slot_in_use_[slot] = 0;
   frames_->RetireAction([this, slot, dimension] {
     WriteNull(slot, dimension);
-    free_texture_slots_.push_back(slot);
+    free_texture_slots_.push_back(static_cast<uint16_t>(slot));
     reported_full_ = false;
   });
 }

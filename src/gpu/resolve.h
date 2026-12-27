@@ -389,6 +389,11 @@ class ResolveCache {
   std::unordered_set<TextureKey, TextureKeyHash> reduced_levels_logged_;
 
   std::unordered_map<TextureKey, std::unique_ptr<Product>, TextureKeyHash> products_;
+  // Both FindImage probes require the same base page. Count active products
+  // in hashed page buckets so collisions only cost an extra lookup. Mix high
+  // bits too since render targets often start on aligned pages.
+  static uint32_t PageBucket(uint32_t page) { return (page * 0x9E3779B9u) >> 22; }
+  std::array<uint32_t, 1024> active_page_counts_{};
   // Active products by ImageKey (at most one: two would overlap).
   std::unordered_map<TextureKey, Product*, TextureKeyHash> active_by_image_;
   RegionIndex regions_;  // ranges of ACTIVE products only

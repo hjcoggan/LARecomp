@@ -318,7 +318,7 @@ void FinishEnvViewPhase(const PPCRegister& phase) {
 }
 
 static uint32_t ShadowPhaseBits() {
-    const std::string s = larecomp::cvar::GetFlagByName("perf_shadow_phase_bits");
+    const std::string s = larecomp::settings::perf_shadow_phase_bits.Get();
     if (s.empty()) return kShadowPhaseBitsDefault;
     const uint32_t v = uint32_t(std::strtoul(s.c_str(), nullptr, 0));
     return v ? v : kShadowPhaseBitsDefault;
@@ -330,9 +330,9 @@ void ApplyRenderPhaseMask() {
     static uint32_t stock_bits = 0;  // of applied_bits, which were set before we touched them
     static bool have_stock = false;
 
-    const bool want = larecomp::cvar::GetFlagByName("perf_no_shadows") == "true";
-    const uint32_t bits = ShadowPhaseBits();
+    const bool want = larecomp::settings::perf_no_shadows.Get();
     if (!want && !was_applied) return;
+    const uint32_t bits = want ? ShadowPhaseBits() : 0u;
 
     auto* base = larecomp::guest::Membase();
     if (!base) return;

@@ -44,6 +44,7 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -89,10 +90,11 @@ struct InputLayoutMemoView {
   std::span<const uint8_t, guest::kStreamCount> strides;
 };
 
-// Own the bytes: draw records in the command stream are recycled.
-struct InputLayoutMemoKey {
+// Draw records are recycled. Borrow only from immutable layout map keys.
+template <typename Declaration>
+struct BasicInputLayoutMemoKey {
   uint64_t vs = 0;
-  std::vector<uint8_t> declaration;
+  Declaration declaration;
   std::array<uint8_t, guest::kStreamCount> strides{};
   bool operator==(const InputLayoutMemoView& view) const {
     return vs == view.vs && declaration.size() == view.declaration.size() &&
@@ -100,13 +102,19 @@ struct InputLayoutMemoKey {
             std::memcmp(declaration.data(), view.declaration.data(), declaration.size()) == 0) &&
            std::memcmp(strides.data(), view.strides.data(), strides.size()) == 0;
   }
-  InputLayoutMemoKey& operator=(const InputLayoutMemoView& view) {
+  BasicInputLayoutMemoKey& operator=(const InputLayoutMemoView& view) {
     vs = view.vs;
-    declaration.assign(view.declaration.begin(), view.declaration.end());
+    if constexpr (std::is_same_v<Declaration, std::span<const uint8_t>>) {
+      declaration = view.declaration;
+    } else {
+      declaration.assign(view.declaration.begin(), view.declaration.end());
+    }
     std::copy(view.strides.begin(), view.strides.end(), strides.begin());
     return *this;
   }
 };
+
+using InputLayoutMemoKey = BasicInputLayoutMemoKey<std::vector<uint8_t>>;
 
 class InputLayouts {
  public:
@@ -142,18 +150,20 @@ class InputLayouts {
 
   std::unique_ptr<InputLayout> Build(const ShaderStore::Entry& vs, const uint8_t* decl,
                                      uint32_t decl_count, const uint8_t* stream_strides);
+  using LayoutMap = std::unordered_map<Key, std::unique_ptr<InputLayout>, KeyHash>;
   // Get without the repeat check: the key, the map, or Build.
-  const InputLayout* Lookup(const ShaderStore::Entry& vs, const uint8_t* decl,
-                            uint32_t decl_count, const uint8_t* stream_strides);
+  const LayoutMap::value_type& Lookup(const ShaderStore::Entry& vs, const uint8_t* decl,
+                                     uint32_t decl_count, const uint8_t* stream_strides);
 
   const ShaderStore& shaders_;
-  std::unordered_map<Key, std::unique_ptr<InputLayout>, KeyHash> layouts_;
+  LayoutMap layouts_;
   std::vector<ShaderStore::VertexElement> scratch_;
   Key scratch_key_;
   uint32_t next_id_ = 1;
   uint32_t reported_ = 0;
   // A repeat skips the key build and map lookup. Layouts live for the session.
-  TwoWayDrawMemo<InputLayoutMemoKey, const InputLayout*> memo_;
+  using MemoKey = BasicInputLayoutMemoKey<std::span<const uint8_t>>;
+  TwoWayDrawMemo<MemoKey, const InputLayout*> memo_;
   MemoStats memo_stats_;
 };
 

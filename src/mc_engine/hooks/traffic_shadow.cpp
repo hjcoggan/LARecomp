@@ -197,7 +197,9 @@ void MaybeLog(State& s, const ts::Limits& limits) {
 
 // The setting went off: forget the census (the published cutoff goes stale by itself, and the renderer's
 // screen-space term then covers every car).
-void NoteOff(State& s) {
+void NoteOff(State& s, const ts::FrameSelection& selection) {
+    // NextTrafficFrame already reset the census under s.lock for a captured off frame.
+    if (selection.frame) return;
     std::lock_guard<std::mutex> guard(s.lock);
     if (s.mode != ts::Mode::kOff) ResetState(s, ts::Mode::kOff);
 }
@@ -481,7 +483,7 @@ void Patch_TrafficCascadeGate(PPCRegister& r11, PPCRegister& r13, PPCRegister& r
     const ts::Mode mode = selection.mode;
     if (mode == ts::Mode::kOff) {
         gates.Add(Gate::kModeOff);
-        NoteOff(s);
+        NoteOff(s, selection);
         return;
     }
 
@@ -811,7 +813,7 @@ void Patch_AmbientCascadeDraw(PPCRegister& r3, PPCRegister& r4, PPCRegister& r13
     const ts::Mode mode = selection.mode;
     if (mode == ts::Mode::kOff) {
         gates.Add(Gate::kModeOff);
-        NoteOff(s);
+        NoteOff(s, selection);
         return;
     }
     const uint8_t* base = GuestBase();
@@ -850,6 +852,7 @@ void Patch_AmbientCascadeDraw(PPCRegister& r3, PPCRegister& r4, PPCRegister& r13
     Eyes eyes;
     float at[3] = {0, 0, 0};
     float distance = std::numeric_limits<float>::quiet_NaN();
+    bool valid_position = false;
     bool measured = false;
     bool have_eye = false;
     if (rejected == 0 || census_phase) {
@@ -858,7 +861,8 @@ void Patch_AmbientCascadeDraw(PPCRegister& r3, PPCRegister& r4, PPCRegister& r13
             const bool render_copy = ThreadReadsRenderCopy(base, uint32_t(r13.u64));
             const uint32_t matrix = car + ts::AmbientMatrixOffset(render_copy, buffer);
             for (uint32_t i = 0; i < 3; ++i) at[i] = ReadGuestF32(base, matrix + ts::kAmbientTranslation + 4u * i);
-            if (ts::PlausiblePosition(at)) {
+            valid_position = ts::PlausiblePosition(at);
+            if (valid_position) {
                 distance = ts::Distance(eyes.eye, at);
                 measured = std::isfinite(distance);
             }
@@ -891,7 +895,7 @@ void Patch_AmbientCascadeDraw(PPCRegister& r3, PPCRegister& r4, PPCRegister& r13
         return;
     }
     gates.Add(eyes.have_main ? Gate::kEyeMain : Gate::kEyeFallback);
-    if (!ts::PlausiblePosition(at)) {
+    if (!valid_position) {
         gates.Add(Gate::kPosition);
         return;
     }

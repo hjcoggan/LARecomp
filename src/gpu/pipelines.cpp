@@ -378,6 +378,7 @@ void Pipelines::Initialize(Device& device, const GuestLayout& layout, ShaderStor
   build_key_memo_.Clear();
   pipeline_lookup_memo_.Clear();
   last_pipeline_ = nullptr;
+  previous_pipeline_ = nullptr;
   device_ = &device;
   layout_ = &layout;
   shaders_ = &shaders;
@@ -587,6 +588,7 @@ void Pipelines::Shutdown() {
   build_key_memo_.Clear();
   pipeline_lookup_memo_.Clear();
   last_pipeline_ = nullptr;
+  previous_pipeline_ = nullptr;
   pipelines_.clear();
   level_dependent_.clear();
   level_dependent_index_.clear();
@@ -2334,6 +2336,10 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
     }
   } else if (last_pipeline_ && last_pipeline_->first == key) {
     return last_pipeline_->second.get();
+  } else if (previous_pipeline_ && previous_pipeline_->first == key) {
+    // Alternating draws can reuse both owning entries without hashing or copying keys.
+    std::swap(last_pipeline_, previous_pipeline_);
+    return last_pipeline_->second.get();
   }
   const auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
@@ -2348,6 +2354,7 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
       // Only the owning map has precedence for the entire pipeline lifetime.
       pipeline_lookup_memo_.Put(key, got);
     } else if (got) {
+      previous_pipeline_ = last_pipeline_;
       last_pipeline_ = &*it;
     }
     return got;

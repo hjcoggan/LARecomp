@@ -273,7 +273,8 @@ void TickVinylShapeCapture() {
     uint32_t lib = GuestRead32(mem, kShapeLib);
     uint32_t db = GuestRead32(mem, kShapeDb);
 
-    if (g_scap_request.exchange(false, std::memory_order_relaxed)) {
+    if (g_scap_request.load(std::memory_order_relaxed) &&
+        g_scap_request.exchange(false, std::memory_order_relaxed)) {
         if (!IsGuestPtr(lib) || !IsGuestPtr(db)) {
             LARECOMP_APP_ERROR("[Vinyl] Capture: catalog not ready — enter the Vinyl editor first.");
         } else if (!g_scap_active) {

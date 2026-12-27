@@ -526,13 +526,15 @@ bool GeometryCache::UseView(uint32_t start, uint32_t length, const Interpretatio
   View& v = r.views[view_index];
   *out_view = &v;
   const bool first_use_in_frame = r.last_frame != frame_;
-  r.last_frame = frame_;
+  if (first_use_in_frame) {
+    r.last_frame = frame_;
+    // A later draw can still see a write. Close the previous frame here.
+    if (!r.changed_in_frame) r.changed_streak = 0;
+    r.changed_in_frame = false;
+  }
 
   if (r.mode == Mode::kWatched) {
     if (v.device && v.device_version == r.version) {
-      if (first_use_in_frame) {
-        r.changed_streak = 0;  // used, unchanged
-      }
       *ref = v.device.reference();
       return true;
     }
@@ -542,10 +544,18 @@ bool GeometryCache::UseView(uint32_t start, uint32_t length, const Interpretatio
     }
     // A copy is needed. It is a change when an earlier copy holds another version.
     const bool changed = r.copied_once && r.copied_version != r.version;
-    if (first_use_in_frame || changed) {
-      r.changed_streak = changed ? r.changed_streak + 1 : 0;
+    // Multiple invalidations between draws still need fresh copies, but
+    // count only once toward the consecutive frames of use threshold.
+    if (changed && !r.changed_in_frame) {
+      ++r.changed_streak;
+      r.changed_in_frame = true;
     }
     if (r.changed_streak >= kDynamicStreak) {
+      // A late write can switch modes after another draw used the ring.
+      // Those watched copies lack a hash and cannot be reused or promoted.
+      if (!first_use_in_frame) {
+        for (View& other : r.views) other.ring_frame = 0;
+      }
       r.mode = Mode::kHashed;
       r.stable_streak = 0;
       r.last_hash_valid = false;

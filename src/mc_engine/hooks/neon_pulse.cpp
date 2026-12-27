@@ -94,7 +94,8 @@ extern "C" REX_FUNC(rex_sub_82353E38) {
     if (rate_ext == 0 && rate_int == 0) return;
 
     const bool fix_on = larecomp::settings::mcla_fix_neon_30hz.Get();
-    if (!g_logged.exchange(true, std::memory_order_relaxed)) {
+    if (!g_logged.load(std::memory_order_relaxed) &&
+        !g_logged.exchange(true, std::memory_order_relaxed)) {
         LARECOMP_APP_INFO("[NeonPulse] first car with a neon flash: flash rate {} exterior, {} interior (a wave of "
                           "{:.1f} Hz and {:.1f} Hz); the pulse is held on the console's 30 Hz clock: {}",
                           static_cast<int>(rate_ext), static_cast<int>(rate_int), mcla::neon::HzOf(rate_ext),

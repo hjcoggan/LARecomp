@@ -365,8 +365,10 @@ static shared::Mode CurrentMode() {
     shared::Mode m;
     m.shared = SharedViewOn();
     m.hud = larecomp::settings::rearview.Get();
+    if (!m.shared) return m;
     const auto request = vlink::CurrentRequest();
     m.side_need = shared::EffectiveSideNeed(m.shared, request);
+    if (!m.side_need) return m;
     if (request.side_mask == cabin::kReader &&
         mc::final_camera::CurrentPlayerCarView() == mc::final_camera::PlayerCarView::kExterior) {
         m.side_need = false;
@@ -805,8 +807,9 @@ void Patch_RearViewCamera(PPCRegister& f1, PPCRegister& f2, PPCRegister& f4) {
         ++g_shared_stats.camera_builds;
         if (cam.applied) ++g_shared_stats.camera_applied;
         vlink::CameraFacts facts;
-        facts.retail_hfov_deg = shared::HudFieldDeg(fov_was, aspect_was, fov_scale);  // the HUD mirror's field without a request (the host's stamp cuts it out of a wider view)
         facts.used_hfov_deg = shared::HorizontalFovDeg(cam.fov_deg, cam.aspect);
+        // Without an applied field, BuildCamera already used the HUD scaled FOV and game aspect.
+        facts.retail_hfov_deg = cam.applied ? shared::HudFieldDeg(fov_was, aspect_was, fov_scale) : facts.used_hfov_deg;
         facts.used_vfov_deg = cam.fov_deg;
         facts.from_request = cam.applied;  // the host's plan follows a requested field, the rectangle otherwise: it rides on this phase's begin marker (NoteMirrorPhase, vlink::PhaseField)
         facts.seq = uint32_t(g_shared_stats.camera_builds & 0xFFu);

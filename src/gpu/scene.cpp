@@ -786,6 +786,36 @@ void Scene::ReportProfile(const char* why, double frames, const ThreadLoad::Samp
   memo_tries_.fill(0);
 }
 
+void Scene::ListState::BindConstants(plume::RenderCommandList* list, const PreparedDraw& d, bool profile) {
+  const auto section = profile ? cpu_timing::Section::kBindConstants : cpu_timing::Section::kCount;
+  if (ActiveBackend() != Backend::kD3D12) {
+    // Compare exactly the bytes pushed. The upload spans already include their offsets.
+    const std::array<uint64_t, 3> addresses = {
+        d.vs_constants.device_address, d.ps_constants.device_address, d.shared_constants.device_address};
+    if (constants_bound && push_addresses == addresses) return;
+    const cpu_timing::Scope cpu_scope(section);
+    list->setGraphicsPushConstants(0, addresses.data(), 0, sizeof(uint64_t) * addresses.size());
+    push_addresses = addresses;
+  } else {
+    static constexpr uint32_t kRoots[3] = {
+        GuestLayout::kVertexConstants, GuestLayout::kPixelConstants, GuestLayout::kSharedConstants};
+    const plume::RenderBufferReference refs[3] = {
+        d.vs_constants.reference(), d.ps_constants.reference(), d.shared_constants.reference()};
+    uint32_t changed = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+      if (!constants_bound || !SameBuffer(constants[i], refs[i])) changed |= 1u << i;
+    }
+    if (!changed) return;
+    const cpu_timing::Scope cpu_scope(section);
+    for (; changed; changed &= changed - 1) {
+      const uint32_t i = std::countr_zero(changed);
+      list->setGraphicsRootDescriptor(refs[i], kRoots[i]);
+      constants[i] = refs[i];
+    }
+  }
+  constants_bound = true;
+}
+
 void Scene::ListState::BindVertexBuffers(plume::RenderCommandList* list, const DrawGeometry& g,
                                          const plume::RenderInputSlot* slots) {
   const auto unchanged = [&](uint32_t i) {
@@ -4170,38 +4200,7 @@ Scene::Skip Scene::Record(PreparedDraw& d, const DrawRecord& r, plume::RenderCom
     bound_.pipeline = d.pipeline;
   }
   Lap(Stage::kBindPipeline);
-  const plume::RenderBufferReference constants[3] = {
-      d.vs_constants.reference(), d.ps_constants.reference(), d.shared_constants.reference()};
-  bool constants_changed = !bound_.constants_bound;
-  for (uint32_t i = 0; i < 3 && !constants_changed; ++i) {
-    constants_changed = constants[i].ref != bound_.constants[i].ref ||
-                        constants[i].offset != bound_.constants[i].offset;
-  }
-  if (constants_changed) {
-    const cpu_timing::Scope cpu_scope(cpu_timing::Section::kBindConstants);
-    if (ActiveBackend() == Backend::kD3D12) {
-      // Each root descriptor only when it moved.
-      static constexpr uint32_t kRoots[3] = {GuestLayout::kVertexConstants,
-                                             GuestLayout::kPixelConstants,
-                                             GuestLayout::kSharedConstants};
-      for (uint32_t i = 0; i < 3; ++i) {
-        if (!bound_.constants_bound || constants[i].ref != bound_.constants[i].ref ||
-            constants[i].offset != bound_.constants[i].offset) {
-          list->setGraphicsRootDescriptor(constants[i], kRoots[i]);
-        }
-      }
-    } else {
-      // The addresses the upload ring read once per chunk.
-      const uint64_t addresses[3] = {d.vs_constants.device_address,
-                                     d.ps_constants.device_address,
-                                     d.shared_constants.device_address};
-      list->setGraphicsPushConstants(0, addresses, 0, sizeof(addresses));
-    }
-    for (uint32_t i = 0; i < 3; ++i) {
-      bound_.constants[i] = constants[i];
-    }
-    bound_.constants_bound = true;
-  }
+  bound_.BindConstants(list, d, /*profile=*/true);
   Lap(Stage::kBindConstants);
   // Only what differs from the list's state.
   if (!bound_.viewport_bound || !SameViewport(bound_.viewport, d.viewport.viewport)) {
@@ -4455,28 +4454,7 @@ Scene::Skip Scene::RecordMirrorDraw(PreparedDraw& d, const DrawRecord& r, plume:
     bound_.pipeline = d.pipeline;
   }
   Lap(Stage::kBindPipeline);
-  const plume::RenderBufferReference constants[3] = {d.vs_constants.reference(), d.ps_constants.reference(), d.shared_constants.reference()};
-  bool constants_changed = !bound_.constants_bound;
-  for (uint32_t i = 0; i < 3 && !constants_changed; ++i) {
-    constants_changed = constants[i].ref != bound_.constants[i].ref || constants[i].offset != bound_.constants[i].offset;
-  }
-  if (constants_changed) {
-    if (ActiveBackend() == Backend::kD3D12) {
-      static constexpr uint32_t kRoots[3] = {GuestLayout::kVertexConstants, GuestLayout::kPixelConstants, GuestLayout::kSharedConstants};
-      for (uint32_t i = 0; i < 3; ++i) {
-        if (!bound_.constants_bound || constants[i].ref != bound_.constants[i].ref || constants[i].offset != bound_.constants[i].offset) {
-          list->setGraphicsRootDescriptor(constants[i], kRoots[i]);
-        }
-      }
-    } else {
-      const uint64_t addresses[3] = {d.vs_constants.device_address, d.ps_constants.device_address, d.shared_constants.device_address};
-      list->setGraphicsPushConstants(0, addresses, 0, sizeof(addresses));
-    }
-    for (uint32_t i = 0; i < 3; ++i) {
-      bound_.constants[i] = constants[i];
-    }
-    bound_.constants_bound = true;
-  }
+  bound_.BindConstants(list, d, /*profile=*/false);
   Lap(Stage::kBindConstants);
   // The viewport the draw's vertices are taken against, in the view's pixels: the rectangle is the whole view (the draw's own NDC and depth range are kept); the scissor is what cuts.
   const plume::RenderViewport viewport = mirror_view_->MapViewport(d.viewport.viewport, d.scale.n);

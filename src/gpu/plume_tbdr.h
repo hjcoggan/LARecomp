@@ -297,23 +297,43 @@ inline std::unordered_map<const void*, FbMeta>& FbMetaMap() {
   return map;
 }
 
+inline std::atomic<uint64_t>& FbMetaGeneration() {
+  static std::atomic<uint64_t> gen{1};
+  return gen;
+}
+
 inline void SetFbMeta(const void* fb, const FbMeta& meta) {
   std::lock_guard<std::mutex> lock(FbMetaMutex());
   FbMetaMap()[fb] = meta;
+  FbMetaGeneration().fetch_add(1, std::memory_order_release);
 }
 
 inline bool GetFbMeta(const void* fb, FbMeta* out) {
+  thread_local uint64_t cached_gen = 0;
+  thread_local const void* cached_key = nullptr;
+  thread_local bool cached_found = false;
+  thread_local FbMeta cached_meta;
+  const uint64_t gen = FbMetaGeneration().load(std::memory_order_acquire);
+  if (cached_found && cached_gen == gen && cached_key == fb) {
+    *out = cached_meta;
+    return true;
+  }
   std::lock_guard<std::mutex> lock(FbMetaMutex());
   auto& map = FbMetaMap();
   auto it = map.find(fb);
   if (it == map.end()) return false;
   *out = it->second;
+  cached_gen = FbMetaGeneration().load(std::memory_order_relaxed);
+  cached_key = fb;
+  cached_found = true;
+  cached_meta = it->second;
   return true;
 }
 
 inline void EraseFbMeta(const void* fb) {
   std::lock_guard<std::mutex> lock(FbMetaMutex());
   FbMetaMap().erase(fb);
+  FbMetaGeneration().fetch_add(1, std::memory_order_release);
 }
 
 // Compatible VkRenderPass cache keyed by attachment formats, sample counts,

@@ -702,6 +702,7 @@ class Pipelines {
   PipelineMap pipelines_;
   // Map entries survive rehash. Only remember successful owning hits, until Shutdown.
   const PipelineMap::value_type* last_pipeline_ = nullptr;
+  const PipelineMap::value_type* previous_pipeline_ = nullptr;
   KeyResult BuildKeyUncached(const XenosState& state, const PipelineInputs& inputs,
                              plume::RenderPrimitiveTopology topology, bool polygonal,
                              const plume::RenderFormat (&color_formats)[kColorTargetCount],

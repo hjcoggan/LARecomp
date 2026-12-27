@@ -163,13 +163,18 @@ bool GuestMemory::IsWatchable(uint32_t physical, uint32_t length) {
 }
 
 void GuestMemory::Drain(Subscriber s, std::vector<Range>& out) {
-  if (s >= kMaxSubscribers || !queues_[s].flag.load(std::memory_order_acquire)) {
+  if (!HasInvalidations(s)) {
     return;
   }
   std::lock_guard lock(mutex_);
   Queue& q = queues_[s];
-  out.insert(out.end(), q.pending.begin(), q.pending.end());
-  q.pending.clear();
+  if (out.empty()) {
+    // Recycle the caller's scratch buffer without copying ranges under the lock.
+    out.swap(q.pending);
+  } else {
+    out.insert(out.end(), q.pending.begin(), q.pending.end());
+    q.pending.clear();
+  }
   q.flag.store(false, std::memory_order_release);
 }
 

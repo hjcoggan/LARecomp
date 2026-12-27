@@ -163,13 +163,14 @@ class GuestOcclusion {
     bool submitted = false;
   };
 
-  void Finish(uint64_t serial);
+  using Uses = std::unordered_map<uint64_t, Use>;
+  void Finish(Uses::iterator it);
   void Abandon(uint64_t serial);
 
   Device* device_ = nullptr;
   bool usable_ = false;
   Slot slots_[kFramesInFlight];
-  std::unordered_map<uint64_t, Use> uses_;
+  Uses uses_;
   uint64_t open_ = 0;  // serial of the open use, 0: none
   uint64_t next_serial_ = 1;
   uint32_t draw_slot_ = 0;  // the slot BeginDraw used last, for EndDraw

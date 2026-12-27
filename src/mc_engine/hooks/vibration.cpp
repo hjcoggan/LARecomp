@@ -69,6 +69,7 @@ void TickVibration() {
     auto* input = larecomp::sdk::Input();
     if (!input) return;
     for (uint32_t user = 0; user < kUsers; ++user) {
+        if (g_driven[user].load(std::memory_order_relaxed) == 0) continue;
         if (g_driven[user].exchange(0, std::memory_order_relaxed) == 0) continue;
         const rex::hid::PadVibration stop{0, 0};
         const auto result = input->SetVibration(user, stop);

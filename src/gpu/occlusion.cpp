@@ -314,12 +314,11 @@ void GuestOcclusion::OnRecord(const OcclusionRecord& record) {
     }
     return;
   }
-  const uint64_t serial = open_;
   open_ = 0;
   it->second.ended = true;
   it->second.ended_at = std::chrono::steady_clock::now();
   if (it->second.outstanding == 0) {
-    Finish(serial);
+    Finish(it);
   }
 }
 
@@ -422,19 +421,13 @@ void GuestOcclusion::OnSlotReady(uint32_t slot_index) {
       it->second.lost = true;
       ++lost_frame_;
     }
-  }
-  // Every draw of the slot has been read (or given up): the uses it completes are done.
-  for (size_t i = 0; i < slot.items.size(); ++i) {
-    const uint64_t serial = slot.items[i].serial;
-    const auto it = uses_.find(serial);
-    if (it == uses_.end()) {
-      continue;
-    }
+    // Each queued draw owns one outstanding count across all slots.
+    // Only the last draw can retire the use.
     if (it->second.outstanding > 0) {
       --it->second.outstanding;
     }
     if (it->second.ended && it->second.outstanding == 0) {
-      Finish(serial);
+      Finish(it);
     }
   }
   slot.reset_count = uint32_t(slot.items.size());
@@ -442,11 +435,7 @@ void GuestOcclusion::OnSlotReady(uint32_t slot_index) {
   slot.submitted = false;
 }
 
-void GuestOcclusion::Finish(uint64_t serial) {
-  const auto it = uses_.find(serial);
-  if (it == uses_.end()) {
-    return;
-  }
+void GuestOcclusion::Finish(Uses::iterator it) {
   const Use use = it->second;
   uses_.erase(it);
   if (use.lost) {

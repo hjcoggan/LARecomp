@@ -24,6 +24,19 @@ constexpr uint32_t kBlendControlRegisters[kColorTargetCount] = {
 constexpr uint32_t kDevEffectiveScissorTl = 10436;
 constexpr uint32_t kDevEffectiveScissorBr = 10440;
 
+// Express each unaligned load as one word so Clang can combine adjacent
+// byte swaps into vector reversals, even with fortified libc headers.
+uint32_t ReadWord(const uint8_t* bytes) {
+#if defined(__clang__) && __clang_major__ >= 11
+  uint32_t word;
+  __builtin_memcpy_inline(&word, bytes, sizeof(word));
+  if constexpr (std::endian::native == std::endian::little) return __builtin_bswap32(word);
+  return word;
+#else
+  return LoadBe32(bytes);
+#endif
+}
+
 // A register read at an offset fixed at compile time: the
 // decode used RegisterWindow::Register, which the compiler left out of line
 // at most calls -- each one searched the nine register blocks again. Every
@@ -34,7 +47,7 @@ uint32_t Reg(const DrawRecord& r) {
   static_assert(offset >= guest::kRegisterWindowBegin &&
                     offset + 4 <= guest::kRegisterWindowBegin + guest::kRegisterWindowBytes,
                 "a register outside the draw's window R");
-  return LoadBe32(r.registers + (offset - guest::kRegisterWindowBegin));
+  return ReadWord(r.registers + (offset - guest::kRegisterWindowBegin));
 }
 
 template <uint32_t kReg>
@@ -55,7 +68,7 @@ uint32_t DeviceDword(const DrawRecord& r) {
   static_assert(kOffset >= guest::kRegisterWindowBegin &&
                     kOffset + 4 <= guest::kRegisterWindowBegin + guest::kRegisterWindowBytes,
                 "a device dword outside the draw's window R");
-  return LoadBe32(r.registers + (kOffset - guest::kRegisterWindowBegin));
+  return ReadWord(r.registers + (kOffset - guest::kRegisterWindowBegin));
 }
 
 template <uint32_t kTarget>
@@ -69,10 +82,9 @@ void DecodeColorTarget(const DrawRecord& r, uint32_t color_mask, ColorTargetStat
   t.bound = r.surfaces[kTarget] != 0 && t.write_mask != 0;
 }
 
-}  // namespace
-
-XenosState DecodeXenosState(const DrawView& view) {
-  const DrawRecord& r = view.record();
+// The captured bytes are independent of the result. Make that explicit so
+// byte loads do not inhibit dead-store elimination and vectorization.
+XenosState DecodeRecord(const DrawRecord& __restrict r) {
   XenosState s;
 
   const auto surface_info = Decode<xreg::RB_SURFACE_INFO, Index(xe::Register::RB_SURFACE_INFO)>(r);
@@ -135,6 +147,12 @@ XenosState DecodeXenosState(const DrawView& view) {
   s.bool_words[6] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 6>(r);
   s.bool_words[7] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 7>(r);
   return s;
+}
+
+}  // namespace
+
+XenosState DecodeXenosState(const DrawView& view) {
+  return DecodeRecord(view.record());
 }
 
 }  // namespace mcla::gpu

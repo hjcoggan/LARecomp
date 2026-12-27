@@ -54,10 +54,16 @@ ViewportInfo ComputeViewport(const XenosState& state, bool pixel_shader_writes_d
   uint32_t xy_offset[2];
   uint32_t xy_extent[2];
 
+  // Viewport edges are bounded by max_unscaled, so edge * s.n is at most
+  // kMaxViewportExtent * kDenominator. Scale::Edge rounding fits in 32 bits here.
+  const auto viewport_edge = [s](uint32_t edge) {
+    return (edge * s.n + Scale::kDenominator / 2) / Scale::kDenominator;
+  };
+
   if (state.clip.clip_disable) {
     for (uint32_t i = 0; i < 2; ++i) {
       xy_offset[i] = 0;
-      xy_extent[i] = s.Edge(max_unscaled);
+      xy_extent[i] = viewport_edge(max_unscaled);
       // The host extent in guest pixels (max_unscaled at a whole scale).
       const float extent = float(xy_extent[i]) / s.value();
       const float pixels_to_ndc = 2.0f / extent;
@@ -76,13 +82,13 @@ ViewportInfo ComputeViewport(const XenosState& state, bool pixel_shader_writes_d
       const float axis_max = float(max_unscaled);
       const uint32_t axis_0 = uint32_t(Clamp(offset_axis - scale_axis_abs, 0.0f, axis_max));
       const uint32_t axis_1 = uint32_t(Clamp(offset_axis + scale_axis_abs, 0.0f, axis_max));
-      const uint32_t host_0 = s.Edge(axis_0);
+      const uint32_t host_0 = viewport_edge(axis_0);
       xy_offset[i] = host_0;
-      xy_extent[i] = s.Edge(axis_1) - host_0;
+      xy_extent[i] = viewport_edge(axis_1) - host_0;
       if (xy_extent[i]) {
         // The host rectangle in guest pixels: [axis_0, axis_1) itself at a
         // whole scale, the rounded edges otherwise.
-        const float origin = float(host_0) / s.value();
+        const float origin = host_0 ? float(host_0) / s.value() : 0.0f;
         const float extent_rounded = float(xy_extent[i]) / s.value();
         out.ndc_scale[i] = scale_axis * 2.0f / extent_rounded;
         out.ndc_offset[i] =

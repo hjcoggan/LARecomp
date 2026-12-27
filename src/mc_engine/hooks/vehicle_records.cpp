@@ -184,7 +184,8 @@ void Rebase(PPCRegister& reg, size_t site) {
     const uint32_t delta = g_delta.load(std::memory_order_relaxed);
     if (!delta) return;
     reg.u64 = static_cast<uint32_t>(reg.u32 + delta);
-    if (!g_site_seen[site].exchange(true, std::memory_order_relaxed))
+    if (!g_site_seen[site].load(std::memory_order_relaxed) &&
+        !g_site_seen[site].exchange(true, std::memory_order_relaxed))
         LARECOMP_APP_DEBUG("[vehicle-records] first access moved at {:08X}", kSites[site]);
 }
 

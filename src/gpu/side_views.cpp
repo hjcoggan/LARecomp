@@ -73,8 +73,12 @@ bool IsForeignUse(const EdramKey& key, uint32_t size_bits) {
   }
   EdramKey identity = key;
   identity.reserved = 0;  // the rules match the layer 0 identity only
-  answer = ForeignUse(Classify(identity, 0), Classify(identity, size_bits), size_bits);
-  last.Put(asked, answer);
+  // An unowned identity cannot be a foreign use. Skip the second rule scan in that case.
+  const SideView owner = Classify(identity, 0);
+  answer = owner != SideView::kNone && ForeignUse(owner, Classify(identity, size_bits), size_bits);
+  if (memo) {
+    last.Put(asked, answer);
+  }
   return answer;
 }
 

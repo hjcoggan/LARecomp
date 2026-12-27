@@ -400,7 +400,7 @@ uint16_t R16(const uint8_t* base, uint32_t ea) {
 }
 
 // A guest C string, or "" when the pointer is null or the bytes are not text.
-std::string GuestString(const uint8_t* base, uint32_t ea, size_t max = 48) {
+std::string_view GuestString(const uint8_t* base, uint32_t ea, size_t max = 48) {
     if (ea < 0x10000u) return {};
     const char* s = reinterpret_cast<const char*>(base + ea);
     size_t n = 0;
@@ -409,7 +409,7 @@ std::string GuestString(const uint8_t* base, uint32_t ea, size_t max = 48) {
         if (c < 0x20 || c > 0x7E) return {};
         ++n;
     }
-    return std::string(s, n);
+    return std::string_view(s, n);
 }
 
 // A movie of the UI manager's map: its entry (what sub_82720898 gets) and the
@@ -420,9 +420,13 @@ struct Screen {
 };
 
 void ReadScreens(const uint8_t* base, std::vector<Screen>& out) {
-    out.clear();
+    // Reuse name storage across frames, keeping an owned snapshot of guest text.
+    size_t used = 0;
     const uint32_t mgr = R32(base, kUiManagerPtr);
-    if (!mgr) return;
+    if (!mgr) {
+        out.clear();
+        return;
+    }
     const uint32_t buckets = R32(base, mgr + kMgrMovieMap);
     const uint16_t count = R16(base, mgr + kMgrMovieCount);
     for (uint32_t i = 0; buckets && i < count; ++i) {
@@ -431,9 +435,14 @@ void ReadScreens(const uint8_t* base, std::vector<Screen>& out) {
             if (!R16(base, node + kMovieNodeKeyLength)) continue;
             const uint32_t holder = R32(base, node + kMovieNodeHolder);
             const uint32_t entry = holder ? R32(base, holder) : 0;
-            if (entry) out.push_back(Screen{entry, GuestString(base, R32(base, node), 64)});
+            if (!entry) continue;
+            if (used == out.size()) out.emplace_back();
+            Screen& screen = out[used++];
+            screen.entry = entry;
+            screen.name.assign(GuestString(base, R32(base, node), 64));
         }
     }
+    out.resize(used);
 }
 
 // A movie that is paced.

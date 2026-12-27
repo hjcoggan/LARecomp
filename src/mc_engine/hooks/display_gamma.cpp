@@ -28,7 +28,6 @@
 #include <rex/kernel/title_runtime.h>
 #include <atomic>
 #include <cstdint>
-#include <string>
 
 #include "larecomp_log.h"
 #include "larecomp_guest.h"
@@ -79,10 +78,9 @@ void WriteU32(uint8_t* base, uint32_t ea, uint32_t value) {
     p[3] = uint8_t(value);
 }
 
-// The pause menu sets the option on another thread than the one that renders, so it is read
-// through the registry, which hands out a copy.
+// Get() copies the string under the setting lock while the pause menu can change it.
 int WantedMode() {
-    return larecomp::cvar::GetFlagByName("display_gamma") == "pc" ? kModePc : kModeTv;
+    return larecomp::settings::display_gamma.Get() == "pc" ? kModePc : kModeTv;
 }
 
 const char* ModeName(int mode) {
@@ -163,11 +161,15 @@ void DisplayGammaOnSwap(PPCContext& ctx, uint8_t* base) {
     const int wanted = WantedMode();
     const int applied = g_applied.load(std::memory_order_relaxed);
     if (applied == wanted) {
-        g_requested.store(kModeUnknown, std::memory_order_relaxed);
-        if (!g_logged.exchange(true, std::memory_order_relaxed)) {
+        if (g_requested.load(std::memory_order_relaxed) != kModeUnknown) {
+            g_requested.store(kModeUnknown, std::memory_order_relaxed);
+        }
+        if (!g_logged.load(std::memory_order_relaxed) &&
+            !g_logged.exchange(true, std::memory_order_relaxed)) {
             LogRamp(base, device, applied);  // the ramp the device was created with
         }
-    } else if (g_requested.exchange(wanted, std::memory_order_relaxed) != wanted) {
+    } else if (g_requested.load(std::memory_order_relaxed) != wanted &&
+               g_requested.exchange(wanted, std::memory_order_relaxed) != wanted) {
         SetRampAgain(ctx, base, device);
         LogRamp(base, device, wanted);
         g_logged.store(true, std::memory_order_relaxed);

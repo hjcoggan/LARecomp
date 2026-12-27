@@ -99,6 +99,12 @@ int64_t ReadCounterByName(const char* name, std::optional<rex::platform::Counter
     return cache ? rex::platform::GetCounter(*cache) : -1;
 }
 
+static uint64_t ConsumeCounter(std::atomic<uint64_t>& counter) {
+    // A racing increment after a zero load remains pending for the next sample.
+    if (!counter.load(std::memory_order_relaxed)) return 0;
+    return counter.exchange(0, std::memory_order_relaxed);
+}
+
 void SampleCounters() {
     static int64_t s_prev_counters[static_cast<size_t>(Ctr::kCount)];
     static std::optional<rex::platform::CounterID> s_ids[static_cast<size_t>(Ctr::kCount)];
@@ -144,8 +150,8 @@ void SampleCounters() {
 
     // Guest draw stats: recorded directly at D3DDevice draw entrypoints, ensuring accurate
     // counts even when SDK REXGLUE_ENABLE_PERF_COUNTERS is compiled out.
-    g_ctr.draws += mcla::draw_stats::g_draw_calls.exchange(0, std::memory_order_relaxed);
-    g_ctr.verts += mcla::draw_stats::g_vertices.exchange(0, std::memory_order_relaxed);
+    g_ctr.draws += ConsumeCounter(mcla::draw_stats::g_draw_calls);
+    g_ctr.verts += ConsumeCounter(mcla::draw_stats::g_vertices);
 }
 
 // GPU interrupt probe. Diagnostic only: everything below is gated on the timing
@@ -296,11 +302,11 @@ void RecordFrameTime() {
                 CTR(gpu_waitregmem_us), CTR(gpu_waitregmem_n),
                 CTR(gpu_cmdwait_us), CTR(dispatched), CTR(interrupts),
                 static_cast<unsigned long long>(
-                    g_int_vblank.exchange(0, std::memory_order_relaxed)),
+                    ConsumeCounter(g_int_vblank)),
                 static_cast<unsigned long long>(
-                    g_int_cpu.exchange(0, std::memory_order_relaxed)),
+                    ConsumeCounter(g_int_cpu)),
                 static_cast<unsigned long long>(
-                    g_int_poison.exchange(0, std::memory_order_relaxed)));
+                    ConsumeCounter(g_int_poison)));
             std::fprintf(log,
                 "           cache/s: tex hit=%llu miss=%llu | pipeline hit=%llu miss=%llu"
                 " | draws=%llu verts=%llu\n",
@@ -314,11 +320,11 @@ void RecordFrameTime() {
             std::fprintf(log,
                 "           spin/s: fence_hits=%llu fence_sw=%llu (%llu us)"
                 "  limiter_spin=%llu us x%llu\n",
-                (unsigned long long)g_fence_hook_calls.exchange(0, std::memory_order_relaxed),
-                (unsigned long long)g_fence_switches.exchange(0, std::memory_order_relaxed),
-                (unsigned long long)g_fence_switch_us.exchange(0, std::memory_order_relaxed),
-                (unsigned long long)g_limiter_spin_us.exchange(0, std::memory_order_relaxed),
-                (unsigned long long)g_limiter_spins.exchange(0, std::memory_order_relaxed));
+                (unsigned long long)ConsumeCounter(g_fence_hook_calls),
+                (unsigned long long)ConsumeCounter(g_fence_switches),
+                (unsigned long long)ConsumeCounter(g_fence_switch_us),
+                (unsigned long long)ConsumeCounter(g_limiter_spin_us),
+                (unsigned long long)ConsumeCounter(g_limiter_spins));
             // The gauges, by name (-1: not registered; the audio ones belong to the audio driver in use).
             auto now = [](const char* name) -> long long {
                 const auto id = rex::platform::FindCounter(name);
@@ -350,7 +356,7 @@ void RecordFrameTime() {
             membase ? ReadGuestF32(membase, kGuestDtMax) : 0.0f,
             sub, sub >= 0 ? sub + 1 : -1,
             static_cast<unsigned long long>(
-                g_fixedstep_hits.exchange(0, std::memory_order_relaxed)),
+                ConsumeCounter(g_fixedstep_hits)),
             (da >= -0.001f && da < 0.001f) ? "<-- FROZEN" : "");
 
         prev_accum_a = accum_a;

@@ -462,7 +462,9 @@ class ResolveMemory {
   // Records for `reason` every waiting encode (`all`) or the ones chosen_
   // marks, the rest waiting on in their order; `needed` of the recorded were
   // needed (counted; SIZE_MAX when the reason names no pages).
-  void Record(plume::RenderCommandList* list, FlushReason reason, size_t needed, bool all);
+  // A delayed frame flush records just the first prefix entries without using chosen_.
+  void Record(plume::RenderCommandList* list, FlushReason reason, size_t needed, bool all,
+              size_t prefix = SIZE_MAX);
   // The batch before something over `spans` (a depth encode, a decode, a
   // vertex copy, a lock): counted with the encodes it needed.
   void FlushFor(plume::RenderCommandList* list, FlushReason reason, const PageSpan* spans,

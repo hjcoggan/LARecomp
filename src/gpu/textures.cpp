@@ -1596,11 +1596,11 @@ TextureCache::Replacement* TextureCache::ReplacementFor(uint64_t hash,
 }
 
 uint64_t TextureCache::ContentHashOf(const TextureKey& key) {
-  const auto it = entries_.find(key);
-  if (it == entries_.end()) {
+  Entry* found = FindEntry(key);
+  if (!found) {
     return 0;
   }
-  Entry& e = *it->second;
+  Entry& e = *found;
   if (e.mode != Mode::kWatched || !e.ranges[0][1]) {
     return 0;
   }
@@ -1618,11 +1618,11 @@ uint64_t TextureCache::ContentHashOf(const TextureKey& key) {
 bool TextureCache::PuddleMask(const TextureFetch& fetch) {
   // Replacement, resolve, unsupported and unavailable inputs keep the original mask.
   const auto fallback = [&](puddle_mask::Fallback reason) { NotePuddleFallback(reason); return false; };
-  const auto found = entries_.find(fetch.key);
-  if (found == entries_.end()) return fallback(puddle_mask::Fallback::kUnavailable);
-  Entry& entry = *found->second;
+  Entry* found = FindEntry(fetch.key);
+  if (!found) return fallback(puddle_mask::Fallback::kUnavailable);
+  Entry& entry = *found;
   const auto& key = fetch.key;
-  const auto host = format::TextureHost(key.format);
+  const auto& host = entry.host;
   const uint32_t channel = (GuestToHostSwizzle(fetch.swizzle, host.host_swizzle) >> 6) & 7u;
   const bool watched = entry.mode == Mode::kWatched;
   if (entry.replacement) return fallback(puddle_mask::Fallback::kReplacement);

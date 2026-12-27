@@ -679,14 +679,18 @@ bool LocalLights::OnResolve(const ResolveRecord& record, const ResolveCache::Sum
     }
     std::array<uint32_t, ll::kMaxPassLights> order{};
     outside = gi_bounce::PartitionOrder(in_pair, selection.count, &order);
-    ll::Selection moved = selection;
-    std::array<ll::PixelRect, ll::kMaxPassLights> moved_rects = rects;
-    for (uint32_t slot = 0; slot < selection.count; ++slot) {
-      moved.lights[slot] = selection.lights[order[slot]];
-      moved_rects[slot] = rects[order[slot]];
+    // PartitionOrder preserves order on each side. Only move lights if an outside light
+    // came from beyond the split, meaning a paired light preceded it.
+    if (outside != 0 && order[outside - 1] >= outside) {
+      ll::Selection moved = selection;
+      std::array<ll::PixelRect, ll::kMaxPassLights> moved_rects = rects;
+      for (uint32_t slot = 0; slot < selection.count; ++slot) {
+        moved.lights[slot] = selection.lights[order[slot]];
+        moved_rects[slot] = rects[order[slot]];
+      }
+      selection = moved;
+      rects = moved_rects;
     }
-    selection = moved;
-    rects = moved_rects;
   }
   const bool lamp_table = ll::LampTableNeeded(selection, in.lamp_shadow);
   const bool shadow_table = ll::ShadowTableNeeded(selection, in.shadow);

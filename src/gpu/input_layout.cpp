@@ -97,13 +97,16 @@ const InputLayout* InputLayouts::Get(const ShaderStore::Entry& vs, const uint8_t
       return *found;
     }
   }
-  const InputLayout* layout = Lookup(vs, decl, decl_count, stream_strides);
-  memo_.Put(key, layout, two_way);
-  return layout;
+  const auto& [stored, layout] = Lookup(vs, decl, decl_count, stream_strides);
+  // Map keys survive rehash and are never erased. Skip the stride suffix.
+  const InputLayoutMemoView stable{stored.vs, {stored.bytes.data(), key.declaration.size()}, strides};
+  memo_.Put(stable, layout.get(), two_way);
+  return layout.get();
 }
 
-const InputLayout* InputLayouts::Lookup(const ShaderStore::Entry& vs, const uint8_t* decl,
-                                        uint32_t decl_count, const uint8_t* stream_strides) {
+const InputLayouts::LayoutMap::value_type& InputLayouts::Lookup(
+    const ShaderStore::Entry& vs, const uint8_t* decl, uint32_t decl_count,
+    const uint8_t* stream_strides) {
   scratch_key_.vs = vs.key;
   scratch_key_.bytes.assign(decl, decl + size_t(decl_count) * guest::kDeclElementBytes);
   // Only the leading big-endian stream field matters for the key.
@@ -126,12 +129,10 @@ const InputLayout* InputLayouts::Lookup(const ShaderStore::Entry& vs, const uint
   }
   auto it = layouts_.find(scratch_key_);
   if (it != layouts_.end()) {
-    return it->second.get();
+    return *it;
   }
   std::unique_ptr<InputLayout> layout = Build(vs, decl, decl_count, stream_strides);
-  const InputLayout* raw = layout.get();
-  layouts_.emplace(scratch_key_, std::move(layout));
-  return raw;
+  return *layouts_.emplace(scratch_key_, std::move(layout)).first;
 }
 
 std::unique_ptr<InputLayout> InputLayouts::Build(const ShaderStore::Entry& vs,

@@ -232,12 +232,17 @@ bool Skip(const uint8_t* base, uint32_t planner) {
         return false;
     }
     static std::atomic<int> said_cap{-1};
-    if (said_cap.exchange(cap, std::memory_order_relaxed) != cap) {
+    if (said_cap.load(std::memory_order_relaxed) != cap && said_cap.exchange(cap, std::memory_order_relaxed) != cap) {
         LARECOMP_APP_INFO("[RaceLine] the rate cap: {} jobs a second per racer, counted on the scene clock (game time: the steady clock, or under a fixed step the updates run x the step)", cap);
     }
     if (JobDue(base, planner, cap, stats)) return false;
     g_skipped_time.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+// Only the exchange winner logs. A set flag never resets during the session.
+bool MarkOnce(std::atomic<bool>& flag) {
+    return !flag.load(std::memory_order_relaxed) && !flag.exchange(true);
 }
 
 // ---------------------------------------------------------------------------------------------- native passes
@@ -288,7 +293,7 @@ bool PlainPassBlocks(uint32_t r1, uint32_t r3, uint32_t r4, uint32_t r5) {
     const bool plain = r1 >= 0x10000u && r1 < race_line::kPhysicalWindow - 256 && race_line::PlainBlock(r3, 25424) && race_line::PlainBlock(r4, 8780) && race_line::PlainBlock(r5, 5376);
     if (!plain) {
         static std::atomic<bool> said{false};
-        if (!said.exchange(true)) LARECOMP_APP_WARN("[RaceLine] a Race Line pass got blocks that are not plain guest RAM (r1 {:#x}, r3 {:#x}, r4 {:#x}, r5 {:#x}): such calls stay recompiled", r1, r3, r4, r5);
+        if (MarkOnce(said)) LARECOMP_APP_WARN("[RaceLine] a Race Line pass got blocks that are not plain guest RAM (r1 {:#x}, r3 {:#x}, r4 {:#x}, r5 {:#x}): such calls stay recompiled", r1, r3, r4, r5);
     }
     return plain;
 }
@@ -325,8 +330,8 @@ void Verdict(Pass p, const uint8_t* base, uint32_t r5, const CheckBuffers& buf, 
     const uint32_t n = g_checked[p].fetch_add(1, std::memory_order_relaxed) + 1;
     g_checked_report[p].store(n, std::memory_order_relaxed);
     if (!same) {
-        g_off_report[p].store(true, std::memory_order_relaxed);
-        if (!g_pass_off[p].exchange(true)) {
+        if (MarkOnce(g_pass_off[p])) {
+            g_off_report[p].store(true, std::memory_order_relaxed);
             uint32_t was = 0, now = 0;
             std::memcpy(&was, buf.native + first, 4);
             std::memcpy(&now, base + r5 + first, 4);
@@ -471,7 +476,7 @@ void CallPathFunction(Twin t, PPCContext& ctx, uint8_t* base, PPCFunc* original,
     const uint32_t csr_twin = rex::ppc::FPSCRPlatform::GetCSR();
     for (uint32_t i = 0; i < spans_n; ++i) std::memcpy(buf.twin + offsets[i], base + spans[i].addr, spans[i].len);
     for (uint32_t i = 0; i < spans_n; ++i) std::memcpy(base + spans[i].addr, buf.before + offsets[i], spans[i].len);  // the input again
-    rex::ppc::FPSCRPlatform::SetCSR(csr0);
+    if (csr_twin != csr0) rex::ppc::FPSCRPlatform::SetCSR(csr0);
     original(ctx, base);
     const uint32_t csr_original = rex::ppc::FPSCRPlatform::GetCSR();
     const uint64_t number = st.checked.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -505,7 +510,7 @@ void CallPathFunction(Twin t, PPCContext& ctx, uint8_t* base, PPCFunc* original,
     }
     const uint64_t bad = st.mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
     if (mode == 1) {
-        if (!st.off.exchange(true)) LARECOMP_APP_WARN("[RaceLine] the twin of {} differs from the recompiled function (call {}: {}): the twin is switched off for this session", kTwinNames[t], number, where);
+        if (MarkOnce(st.off)) LARECOMP_APP_WARN("[RaceLine] the twin of {} differs from the recompiled function (call {}: {}): the twin is switched off for this session", kTwinNames[t], number, where);
     } else if (bad <= 5 || bad % 1000 == 0) {
         LARECOMP_APP_WARN("[RaceLine] check: the twin of {} differs from the recompiled function (mismatch {} at call {}: {})", kTwinNames[t], bad, number, where);
     }
@@ -644,7 +649,8 @@ extern "C" REX_FUNC(rex_sub_8216CBC0) {
         if (PlainPassBlocks(ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32)) {
             ctx.fpscr.DisableFlushMode();
             const race_line::Constants& k = Consts(base);
-            if (CheckLimit() == 0 || g_checked[kBackward].load(std::memory_order_relaxed) >= CheckLimit()) {
+            const uint32_t limit = CheckLimit();
+            if (limit == 0 || g_checked[kBackward].load(std::memory_order_relaxed) >= limit) {
                 ctx.f1.f64 = race_line::BackwardPass(base, k, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
                 return;
             }
@@ -672,7 +678,8 @@ extern "C" REX_FUNC(rex_sub_8216CDD0) {
         if (PlainPassBlocks(ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32)) {
             ctx.fpscr.DisableFlushMode();
             const race_line::Constants& k = Consts(base);
-            if (CheckLimit() == 0 || g_checked[kForward].load(std::memory_order_relaxed) >= CheckLimit()) {
+            const uint32_t limit = CheckLimit();
+            if (limit == 0 || g_checked[kForward].load(std::memory_order_relaxed) >= limit) {
                 race_line::ForwardPass(base, k, ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.f1.f64);
                 return;
             }

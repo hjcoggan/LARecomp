@@ -258,7 +258,8 @@ static void EnforceFrameLimit(bool xell_paced) {
         automatic, mcla::gpu::LimitFrameRateForComposedPresents);
 #if defined(__APPLE__)
     static std::atomic<int32_t> reported_limit{-1};
-    if (reported_limit.exchange(limit, std::memory_order_relaxed) != limit) {
+    if (reported_limit.load(std::memory_order_relaxed) != limit &&
+        reported_limit.exchange(limit, std::memory_order_relaxed) != limit) {
         REXLOG_INFO("Rendered frame limit: {} fps (0 means uncapped)", limit);
     }
 #endif
@@ -318,9 +319,16 @@ static void EnforceFrameLimit(bool xell_paced) {
             const uint64_t late = woke > target ? woke - target : 0;
             late_us = std::clamp<uint64_t>(std::max(late, late_us * 98 / 100), 5, 95);
         }
-        const uint64_t spin_from = now_us();
-        while (spin && now_us() < next_us) {
-            __asm__ __volatile__("yield" ::: "memory");
+        if (spin) {
+            const uint64_t spin_from = now_us();
+            uint64_t current = spin_from;
+            while (current < next_us) {
+                __asm__ __volatile__("yield" ::: "memory");
+                current = now_us();
+            }
+            if (current != spin_from) {
+                g_limiter_spin_us.fetch_add(current - spin_from, std::memory_order_relaxed);
+            }
         }
 #else
         uint64_t remaining = next_us - now;
@@ -375,10 +383,10 @@ static void EnforceFrameLimit(bool xell_paced) {
 #endif
             std::this_thread::yield();
         }
-#endif
         // How much wall time this thread spent burning a core to hit the
         // deadline, as opposed to sleeping through it.
         g_limiter_spin_us.fetch_add(now_us() - spin_from, std::memory_order_relaxed);
+#endif
         g_limiter_spins.fetch_add(1, std::memory_order_relaxed);
     }
 

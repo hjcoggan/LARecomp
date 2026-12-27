@@ -409,8 +409,15 @@ void LightManager::OnPresent() {
   }
   ++presents_;
   ++frames_total_;
-  const lm::Collector::Stats& st = collector_.stats();
   const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(frame_cpu_).count());
+  frame_cpu_ = {};
+  begun_ = false;
+  shadows_begun_ = false;
+  if (every_ <= 0) {
+    window_ = Window{};  // flips or a consumer only: nothing is logged, the window does not grow
+    return;
+  }
+  const lm::Collector::Stats& st = collector_.stats();
   ++window_.frames;
   window_.with_lights += st.headlights + st.lamps != 0 ? 1u : 0u;
   window_.with_volume += volume_seen_ ? 1u : 0u;
@@ -425,13 +432,6 @@ void LightManager::OnPresent() {
   window_.car_frames += cars_now_ != 0 ? 1u : 0u;
   window_.cpu_ns += ns;
   window_.cpu_max_ns = std::max(window_.cpu_max_ns, ns);
-  frame_cpu_ = {};
-  begun_ = false;
-  shadows_begun_ = false;
-  if (every_ <= 0) {
-    window_ = Window{};  // flips or a consumer only: nothing is logged, the window does not grow
-    return;
-  }
   if (!lights_seen_ && st.headlights + st.lamps != 0) {
     lights_seen_ = true;
     Census();  // the first frame with a light: the line is there at once, and the window starts again after it
@@ -446,6 +446,9 @@ void LightManager::OnPresent() {
 void LightManager::PollCars() {
   const larecomp::gpu::car_lights::CarLightsFrame& frame = cars_.Poll(car_frames_, have_car_reference_ ? car_reference_ : nullptr);
   lamp_bodies_read_ = false;
+  if (!Checking()) {
+    return;  // Skip census totals and temporary police lights. Consumers read the polled cars directly.
+  }
   cars_now_ = frame.count;
   car_lamps_on_ = 0;
   point_lights_.clear();

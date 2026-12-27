@@ -1107,11 +1107,11 @@ bool LocalShadow::RecordMaps(const ResolveRecord& record, const ResolveCache::Su
       actors.push_back(i);
     }
   }
-  std::vector<rules::Candidate> candidates;
+  auto& candidates = candidates_;
   candidates.reserve(usable.size());
-  std::vector<uint32_t> keep(usable.size());
-  std::vector<uint32_t> index_of;
-  index_of.reserve(usable.size());
+  if (selected_.size() < usable.size()) {
+    selected_.resize(usable.size());
+  }
   for (uint32_t v = 0; v < plan.views; ++v) {
     Plan::View& view = plan.view[v];
     const HeldView& held = held_views_[v];
@@ -1139,7 +1139,6 @@ bool LocalShadow::RecordMaps(const ResolveRecord& record, const ResolveCache::Su
       continue;
     }
     candidates.clear();
-    index_of.clear();
     // The verdicts are counted for each view, as they always were (the log says "per view, once each").
     verdicts[size_t(rules::Skip::kNotWvp)] += shared_not_wvp;
     verdicts[size_t(rules::Skip::kUnusable)] += shared_unusable;
@@ -1156,13 +1155,12 @@ bool LocalShadow::RecordMaps(const ResolveRecord& record, const ResolveCache::Su
       cand.own_car = own_car(c);
       cand.distance = rules::detail::Distance(c.origin, view.spec.eye);
       candidates.push_back(cand);
-      index_of.push_back(i);
     }
     const uint32_t cap = banded_ ? light_budget::ShadowDrawCap(view.tile.size) : rules::kMaxDrawsPerView;
-    const uint32_t kept = rules::SelectForView(candidates.data(), uint32_t(candidates.size()), cap, keep.data(), verdicts);
+    const uint32_t kept = rules::SelectForView(candidates.data(), uint32_t(candidates.size()), cap, selected_.data(), verdicts);
     view.keep.assign(kept, 0);
     for (uint32_t k = 0; k < kept; ++k) {
-      view.keep[k] = index_of[keep[k]];
+      view.keep[k] = candidates[selected_[k]].index;
     }
   }
   if (any_pending) {

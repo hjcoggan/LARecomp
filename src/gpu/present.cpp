@@ -474,8 +474,8 @@ void PresentPass::PrepareRoute(plume::RenderCommandList* list, uint32_t width, u
   fit_ = FitOf(source_width_, source_height_, width, height, display_aspect_, frame_aspect_);
   if (larecomp::settings::mcla_gpu_fsr.Get()) {
     PrepareFsr(list, fit_);
-  } else if (!quiet_route_ && !reported_route_.empty()) {
-    reported_route_.clear();
+  } else if (!quiet_route_ && reported_route_) {
+    reported_route_.reset();
     REXLOG_INFO("[gpu] present: FSR1 off (mcla_gpu_fsr); bilinear present");
   }
   if (route_ == Route::kBilinear) {
@@ -729,8 +729,7 @@ void PresentPass::PrepareFsr(plume::RenderCommandList* list, const Fit& fit) {
   // Only an upscale on both axes: EASU is an upscaler, and the letterbox keeps
   // the aspect, so one axis up and the other not is rounding.
   if (fit.w <= source_width_ || fit.h <= source_height_) {
-    const std::string route = std::format("bilinear {}x{} -> {}x{}", source_width_,
-                                          source_height_, fit.w, fit.h);
+    const ReportedRoute route{source_width_, source_height_, fit.w, fit.h, 0, 0, 0};
     if (!quiet_route_ && route != reported_route_) {
       reported_route_ = route;
       REXLOG_INFO("[gpu] present: FSR1 on, not used: the letterbox {}x{} is not larger than the "
@@ -770,13 +769,14 @@ void PresentPass::PrepareFsr(plume::RenderCommandList* list, const Fit& fit) {
     return;
   }
   sharpness_ = float(std::exp2(-larecomp::settings::mcla_gpu_fsr_sharpness.Get()));
-  const std::string route =
-      std::format("fsr1 {}x{} -> {}x{}, {} EASU pass{}{}", source_width_, source_height_, fit.w,
-                  fit.h, passes, passes == 1 ? "" : "es",
-                  stretch ? std::format(" to {}x{} then bilinear", w, h) : std::string());
+  const ReportedRoute route{source_width_, source_height_, fit.w, fit.h, passes, w, h};
   if (!quiet_route_ && route != reported_route_) {
     reported_route_ = route;
-    REXLOG_INFO("[gpu] present: {}, RCAS sharpness {:.3f}", route, sharpness_);
+    const std::string description =
+        std::format("fsr1 {}x{} -> {}x{}, {} EASU pass{}{}", source_width_, source_height_, fit.w,
+                    fit.h, passes, passes == 1 ? "" : "es",
+                    stretch ? std::format(" to {}x{} then bilinear", w, h) : std::string());
+    REXLOG_INFO("[gpu] present: {}, RCAS sharpness {:.3f}", description, sharpness_);
   }
   // The table, 1:1 into chain_[0]: the present's own pass.
   pass_timing_->Mark(list, "fsr1 gamma table");

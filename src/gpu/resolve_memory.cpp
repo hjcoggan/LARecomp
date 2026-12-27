@@ -1191,6 +1191,7 @@ bool ResolveMemory::Encode(plume::RenderCommandList* list, const Copy& copy, Fus
   pages_.clear();
   uint32_t low_page = UINT32_MAX, high_page = 0;
   cpu_timing::Scope scan_timed(cpu_timing::Section::kEncodePages);
+  uint32_t ensured_chunk = UINT32_MAX;
   for (uint32_t i = 0; i < page_span; ++i) {
     if (!touched_[i].first) {
       continue;
@@ -1198,9 +1199,12 @@ bool ResolveMemory::Encode(plume::RenderCommandList* list, const Copy& copy, Fus
     const uint32_t page = first_page + i;
     low_page = std::min(low_page, page);
     high_page = std::max(high_page, page);
-    if (!EnsureChunk(list, page >> (kChunkShift - kPageShift))) {
+    // Pages are visited in order and allocated chunks stay resident.
+    const uint32_t chunk = page >> (kChunkShift - kPageShift);
+    if (chunk != ensured_chunk && !EnsureChunk(list, chunk)) {
       return fail("no pool chunk for the destination");
     }
+    ensured_chunk = chunk;
     if (touched_[i].second < kPageBytes && !(page_flags_[page] & kValid)) {
       pages_.push_back(page);
     }
@@ -1551,8 +1555,11 @@ void ResolveMemory::Flush(plume::RenderCommandList* list, FlushReason reason) {
   if (reason == FlushReason::kEndOfFrame && delay_ > 0 && !sweep) {
     // The ones that waited `delay_` frames: a prefix of the list (it is in the
     // order they were made), so every older one over their pages comes along.
-    Choose([&](const Pending& p) { return p.frame + delay_ <= frame_; });
-    Record(list, reason, SIZE_MAX, false);
+    size_t due = 0;
+    while (due < pending_.size() && pending_[due].frame + delay_ <= frame_) {
+      ++due;
+    }
+    Record(list, reason, SIZE_MAX, false, due);
   } else {
     Record(list, reason, SIZE_MAX, true);
   }
@@ -1604,13 +1611,16 @@ void ResolveMemory::FlushForLock(plume::RenderCommandList* list, uint32_t addres
 }
 
 void ResolveMemory::Record(plume::RenderCommandList* list, FlushReason reason, size_t needed,
-                           bool all) {
+                           bool all, size_t prefix) {
   const cpu_timing::Scope cpu_scope(cpu_timing::Section::kBatchRecord);
-  const auto recorded = [&](size_t i) { return all || chosen_[i] != 0; };
+  const size_t count = all ? pending_.size() : (prefix != SIZE_MAX ? prefix : needed);
+  const auto recorded = [&](size_t i) {
+    return all || (prefix != SIZE_MAX ? i < prefix : chosen_[i] != 0);
+  };
   if (reason == FlushReason::kEndOfFrame && counters_) {
     // For the count of the ones the next frame writes again (BeforeResolve).
     last_batch_.clear();
-    for (size_t i = 0; i < pending_.size(); ++i) {
+    for (size_t i = 0; i < std::min(prefix, pending_.size()); ++i) {
       if (recorded(i)) {
         const Pending& p = pending_[i];
         last_batch_.push_back({p.key, p.level, p.x0, p.y0, p.x1, p.y1});
@@ -1619,13 +1629,6 @@ void ResolveMemory::Record(plume::RenderCommandList* list, FlushReason reason, s
   }
   if (pending_.empty() || !list) {
     return;
-  }
-  size_t count = pending_.size();
-  if (!all) {
-    count = 0;
-    for (size_t i = 0; i < pending_.size(); ++i) {
-      count += chosen_[i] != 0;
-    }
   }
   if (count == 0) {
     return;

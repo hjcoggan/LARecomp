@@ -96,7 +96,8 @@ extern "C" REX_FUNC(rex_sub_823553F8) {
     if (car.on && nl::Brightest(car.colour) > 0.0f) {
         nl::Tube tube;
         const bool placed = nl::ResolveTube(car, &tube);
-        if (placed ? !g_logged_first.exchange(true, std::memory_order_relaxed) : !g_logged_unplaced.exchange(true, std::memory_order_relaxed)) {
+        auto& logged = placed ? g_logged_first : g_logged_unplaced;
+        if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed)) {
             LARECOMP_APP_INFO("{}", nl::FormatLine(car, tube, placed));
         }
     }

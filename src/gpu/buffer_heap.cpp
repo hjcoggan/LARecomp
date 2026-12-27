@@ -145,13 +145,8 @@ uint32_t BufferHeap::AllocNode(uint32_t page, uint64_t offset, uint64_t length) 
     node_nexts_.push_back(kInvalidNode);
     node_buckets_.push_back(0);
   }
-  FreeNode& n = nodes_[id];
-  n.offset = offset;
-  n.length = length;
-  n.page = page;
-  node_prevs_[id] = kInvalidNode;
-  node_nexts_[id] = kInvalidNode;
-  node_buckets_[id] = BucketForSize(length);
+  // LinkBucket initializes both links and the bucket before the node is used.
+  nodes_[id] = FreeNode{offset, length, page};
   return id;
 }
 
@@ -210,16 +205,19 @@ void BufferHeap::UnlinkBucket(uint32_t id) {
 }
 
 uint32_t BufferHeap::FindFitNode(uint64_t length) const {
-  const uint32_t b = BucketForSize(length);
   const bool exact_pow2 = (length & (length - 1)) == 0;
 #ifdef LARECOMP_BLOOD
   const uint32_t start_b = la_seg_start_bucket_for_alloc(length);
   const uint32_t picked = la_seg_pick_bucket(non_empty_mask_, start_b);
+  // Page-sized or smaller requests never reach the bucket clamp.
+  static_assert(kPageSize < (kAlignment << (kNumBuckets - 1)));
+  const uint32_t b = start_b - uint32_t(!exact_pow2);
   // Every block in buckets >= start_b is guaranteed >= length (O(1) via ctz).
   if (picked != kInvalidNode) {
     return bucket_heads_[picked];
   }
 #else
+  const uint32_t b = BucketForSize(length);
   const uint32_t start_b = exact_pow2 ? b : (b < kNumBuckets - 1 ? b + 1 : kNumBuckets - 1);
   // Every block in buckets >= start_b is guaranteed >= length (O(1) via ctz).
   const uint32_t avail = non_empty_mask_ >> start_b;

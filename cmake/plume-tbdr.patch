@@ -364,7 +364,7 @@
          VkImageLayout srcLayout = toImageLayout(src->textureLayout);
          VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
          VkImageResolve imageResolve = {};
-@@ -3906,6 +4132,67 @@
+@@ -3906,6 +4132,69 @@
          assert(targetFramebuffer != nullptr);
          
          if (activeRenderPass == VK_NULL_HANDLE) {
@@ -378,9 +378,10 @@
 +                        for (uint32_t i = 0; i < meta.color_count; i++) {
 +                            const VulkanTexture *tex = targetFramebuffer->colorAttachments[i];
 +                            mcla::gpu::plume_tbdr::PendingClear pc;
++                            auto *entry = state.Find(tex);
 +                            if (tex && tex->desc.mipLevels == 1 && tex->desc.arraySize == 1 &&
 +                                targetFramebuffer->width == tex->desc.width && targetFramebuffer->height == tex->desc.height &&
-+                                state.Find(tex) && state.Find(tex)->has_color) {
++                                entry && entry->has_color) {
 +                                state.Take(tex, &pc);
 +                                mask |= uint16_t(1u << i);
 +                                clearValues[i].color = pc.color;
@@ -388,9 +389,10 @@
 +                        }
 +                        if (targetFramebuffer->depthAttachment && !targetFramebuffer->depthAttachmentReadOnly) {
 +                            const VulkanTexture *tex = targetFramebuffer->depthAttachment;
++                            auto *entry = state.Find(tex);
 +                            if (tex->desc.mipLevels == 1 && tex->desc.arraySize == 1 &&
 +                                targetFramebuffer->width == tex->desc.width && targetFramebuffer->height == tex->desc.height &&
-+                                state.Find(tex) && (state.Find(tex)->has_depth || state.Find(tex)->has_stencil)) {
++                                entry && (entry->has_depth || entry->has_stencil)) {
 +                                mcla::gpu::plume_tbdr::PendingClear pc;
 +                                state.Take(tex, &pc);
 +                                if (pc.has_depth) mask |= uint16_t(1u << 8);
@@ -432,7 +434,7 @@
              VkRenderPassBeginInfo beginInfo = {};
              beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
              beginInfo.renderPass = targetFramebuffer->renderPass;
-@@ -5245,6 +5532,7 @@
+@@ -5245,6 +5534,7 @@
          }
  
          if (vk != VK_NULL_HANDLE) {

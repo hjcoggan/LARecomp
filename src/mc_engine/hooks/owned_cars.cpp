@@ -1007,7 +1007,10 @@ enum SiteIndex : size_t {
 std::array<std::atomic<bool>, kSiteCount> g_site_seen{};
 
 void FirstAccess(size_t site, const char* name) {
-    if (!g_site_seen[site].exchange(true, std::memory_order_relaxed))
+    // Seen flags never reset. Only racing first callers need an exchange.
+    auto& seen = g_site_seen[site];
+    if (seen.load(std::memory_order_relaxed)) return;
+    if (!seen.exchange(true, std::memory_order_relaxed))
         LARECOMP_APP_DEBUG("[owned-cars] first access moved at {}", name);
 }
 

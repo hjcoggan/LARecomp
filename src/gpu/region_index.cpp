@@ -153,6 +153,22 @@ void RegionIndex::TreeInsert(uint32_t start, uint32_t end_inc, Id id) {
   }
 }
 
+uint32_t RegionIndex::ChildPosition(const InternalNode& node, uint32_t start, Id id) {
+  // Upper bound among separators 1..count-1. Child 0 also covers keys
+  // preceding the first minimum.
+  uint32_t lo = 1;
+  uint32_t hi = node.count;
+  while (lo < hi) {
+    const uint32_t mid = (lo + hi) / 2;
+    if (KeyLess(start, id, node.min_start[mid], node.min_id[mid])) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo - 1;
+}
+
 RegionIndex::InsertResult RegionIndex::InsertNode(uint32_t node_idx, uint32_t height,
                                                   uint32_t start, uint32_t end_inc, Id id) {
   InsertResult res;
@@ -217,19 +233,8 @@ RegionIndex::InsertResult RegionIndex::InsertNode(uint32_t node_idx, uint32_t he
     return res;
   }
 
-  // Descend internal node: largest child_pos with min_key <= (start, id), or 0.
-  uint32_t child_pos = 0;
-  uint32_t child_idx = 0;
-  {
-    const InternalNode& node = internals_[node_idx];
-    for (uint32_t i = 1; i < node.count; ++i) {
-      if (KeyLess(start, id, node.min_start[i], node.min_id[i])) {
-        break;
-      }
-      child_pos = i;
-    }
-    child_idx = node.child[child_pos];
-  }
+  const uint32_t child_pos = ChildPosition(internals_[node_idx], start, id);
+  const uint32_t child_idx = internals_[node_idx].child[child_pos];
 
   const InsertResult sub = InsertNode(child_idx, height - 1, start, end_inc, id);
   // Re-fetch node reference after potential vector reallocation inside InsertNode.
@@ -514,13 +519,7 @@ bool RegionIndex::RemoveNode(uint32_t node_idx, uint32_t height, uint32_t start,
   }
 
   InternalNode& node = internals_[node_idx];
-  uint32_t child_pos = 0;
-  for (uint32_t i = 1; i < node.count; ++i) {
-    if (KeyLess(start, id, node.min_start[i], node.min_id[i])) {
-      break;
-    }
-    child_pos = i;
-  }
+  const uint32_t child_pos = ChildPosition(node, start, id);
   ChildSummary child_summary;
   const bool underflow =
       RemoveNode(node.child[child_pos], height - 1, start, id, &child_summary);

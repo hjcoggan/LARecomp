@@ -108,6 +108,8 @@ class RegionIndex {
     uint32_t count = 0;
   };
 
+  static uint32_t ChildPosition(const InternalNode& node, uint32_t start, Id id);
+
   struct ChildSummary {
     uint32_t min_start = 0;
     uint32_t min_id = 0;
@@ -208,6 +210,11 @@ class RegionIndex {
   static bool OverlapsInc(uint32_t r_start, uint32_t r_end_inc, uint32_t q_start,
                           uint32_t q_end_inc) {
 #ifdef LARECOMP_BLOOD
+    // Sorted scans already checked the start. Reject expired ranges before
+    // crossing the Blood ABI, especially for sparse invalidations.
+    if (r_end_inc < q_start) {
+      return false;
+    }
     return la_itree_overlaps_inc(r_start, r_end_inc, q_start, q_end_inc);
 #else
     return r_start <= q_end_inc && r_end_inc >= q_start;

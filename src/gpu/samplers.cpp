@@ -145,7 +145,12 @@ void Samplers::Shutdown() {
 uint32_t Samplers::Get(const uint32_t fetch_dwords[6], uint32_t mip_min, uint32_t mip_max,
                        bool surface_sample, int32_t extra_bias, bool force_linear) {
   xe::TextureFetch fetch;
+  // Let Clang load just the sampler fields even with fortified libc headers.
+#if defined(__clang__) && __clang_major__ >= 11
+  __builtin_memcpy_inline(&fetch, fetch_dwords, sizeof(fetch));
+#else
   std::memcpy(&fetch, fetch_dwords, sizeof(fetch));
+#endif
 
   Description d;
   d.clamp[0] = uint8_t(fetch.clamp_x);

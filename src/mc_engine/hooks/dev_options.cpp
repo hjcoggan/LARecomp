@@ -233,17 +233,17 @@ static void QueueDebugOption(const std::string& name, const std::string& value) 
 // so it is applied directly and per-frame in ApplyRenderPhaseMask() instead —
 // which also makes it take hold without a restart.
 struct PerfDebugOption {
-    const char* cvar;
+    const rex::Setting<bool>& setting;  // Read staged values even for restart-required switches.
     const char* option;
     const char* read;  // when the game reads the switch, for the log line of a change
 };
 
 static constexpr PerfDebugOption kPerfDebugOptions[] = {
-    {"perf_no_race_shadows",      "noraceshadows",  "when that system is made"},
-    {"perf_fast_vehicle_shadows", "fastVehShadows", "at every car shadow draw: live"},
-    {"perf_no_impostors",         "noimpostors",    "once, when the world is set up at start-up"},
-    {"perf_no_trees",             "notrees",        "when the world's props are parsed"},
-    {"perf_no_fullscreen_blur",   "nofsblur",       "once, when the start-up chain makes the blur object"},
+    {larecomp::settings::perf_no_race_shadows,      "noraceshadows",  "when that system is made"},
+    {larecomp::settings::perf_fast_vehicle_shadows, "fastVehShadows", "at every car shadow draw: live"},
+    {larecomp::settings::perf_no_impostors,         "noimpostors",    "once, when the world is set up at start-up"},
+    {larecomp::settings::perf_no_trees,             "notrees",        "when the world's props are parsed"},
+    {larecomp::settings::perf_no_fullscreen_blur,   "nofsblur",       "once, when the start-up chain makes the blur object"},
 };
 
 void ApplyPerfDebugOptions() {
@@ -255,7 +255,7 @@ void ApplyPerfDebugOptions() {
     QueueDebugOption("rearview", "1");
 
     for (const auto& p : kPerfDebugOptions) {
-        if (larecomp::cvar::GetFlagByName(p.cvar) != "true") continue;
+        if (!p.setting.GetPending()) continue;
         QueueDebugOption(p.option, "1");
     }
 }
@@ -286,7 +286,7 @@ void ApplyLoadTimeDevOptions() {
 
     for (size_t i = 0; i < std::size(kPerfDebugOptions); ++i) {
         const auto& p = kPerfDebugOptions[i];
-        const bool want = larecomp::cvar::GetFlagByName(p.cvar) == "true";
+        const bool want = p.setting.GetPending();
         if (primed && want == last[i]) continue;
         last[i] = want;
 

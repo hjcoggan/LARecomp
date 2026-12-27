@@ -212,6 +212,12 @@ bool ShaderStore::Attach(const std::filesystem::path& folder) {
     path_.clear();
     return false;
   }
+  // FNV identities are already hashed. Keep the common lookup to a mask and a key check.
+  // Map nodes stay put until Shutdown, and attached_ publishes both tables together.
+  entry_index_.assign(std::bit_ceil(entries_.size() * 4), nullptr);
+  for (const auto& [key, entry] : entries_) {
+    entry_index_[key & (entry_index_.size() - 1)] = &entry;
+  }
   folder_ = folder;
   // The exact size and hash name the build of the pack a log was made with.
   REXLOG_INFO("[gpu] shader pack: {} shaders from {} ({} bytes, xxh3 {:016x}, {})",
@@ -314,6 +320,7 @@ void ShaderStore::Shutdown() {
   hdr_variant_count_ = 0;
   variants_.clear();
   variants_file_.reset();
+  entry_index_.clear();
   entries_.clear();
   file_.reset();
   device_ = nullptr;
@@ -323,6 +330,10 @@ const ShaderStore::Entry* ShaderStore::Find(uint64_t identity) const {
   if (!attached_.load(std::memory_order_acquire)) {
     pending_lookups_.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
+  }
+  const Entry* entry = entry_index_[identity & (entry_index_.size() - 1)];
+  if (!entry || entry->key == identity) {
+    return entry;
   }
   const auto it = entries_.find(identity);
   return it == entries_.end() ? nullptr : &it->second;

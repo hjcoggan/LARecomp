@@ -484,7 +484,6 @@ extern "C" REX_FUNC(rex_sub_822B0660) {
     const PhotoDrag outer = g_photo_drag;
     g_photo_drag = {};
     larecomp::mouselook::PhotoSteps steps;
-    float dt = 0.0f;
     if (PhotoSnapShotInFront(base)) {
         using Clock = std::chrono::steady_clock;
         static Clock::time_point last{};  // the camera tick's thread
@@ -493,18 +492,21 @@ extern "C" REX_FUNC(rex_sub_822B0660) {
         last = now;
         float dx = 0.0f, dy = 0.0f;
         larecomp::mouselook::TakeDragTurn(host_dt, dx, dy);
-        dt = ReadGuestF32(base, kFrameTime);
-        mc::final_camera::Pose pose;
-        double age = 0.0;
-        const float fov = mc::final_camera::Latest(&pose, &age) ? pose.fov_degrees : kPhotoFov;
-        const float per_count = float(larecomp::settings::cam_freelook_sens.Get()) * larecomp::mouselook::DragZoomScale(fov, kPhotoFov);
+        // With no drag, the default single step leaves both stick axes to the game.
         g_photo_drag.on = true;
-        steps = larecomp::mouselook::SplitPhotoTurn(dx * per_count, -dy * per_count);  // the mouse pushed away raises the camera
-        g_photo_drag.x = larecomp::mouselook::PhotoStickValue(steps.yaw, kYawRate, dt);
-        g_photo_drag.y = larecomp::mouselook::PhotoStickValue(steps.pitch, kPitchRate, dt);
-        if ((dx != 0.0f || dy != 0.0f) && larecomp::settings::mouse_look_log.Get())
-            MC_INFO("[photo-drag] counts=({:.2f}, {:.2f}) per_count={:.6f} fov={:.2f} dt={:.4f} steps={} values=({:.3f}, {:.3f})", dx, dy,
-                    per_count, fov, dt, steps.count, g_photo_drag.x, g_photo_drag.y);
+        if (dx != 0.0f || dy != 0.0f) {
+            const float dt = ReadGuestF32(base, kFrameTime);
+            mc::final_camera::Pose pose;
+            double age = 0.0;
+            const float fov = mc::final_camera::Latest(&pose, &age) ? pose.fov_degrees : kPhotoFov;
+            const float per_count = float(larecomp::settings::cam_freelook_sens.Get()) * larecomp::mouselook::DragZoomScale(fov, kPhotoFov);
+            steps = larecomp::mouselook::SplitPhotoTurn(dx * per_count, -dy * per_count);  // the mouse pushed away raises the camera
+            g_photo_drag.x = larecomp::mouselook::PhotoStickValue(steps.yaw, kYawRate, dt);
+            g_photo_drag.y = larecomp::mouselook::PhotoStickValue(steps.pitch, kPitchRate, dt);
+            if (larecomp::settings::mouse_look_log.Get())
+                MC_INFO("[photo-drag] counts=({:.2f}, {:.2f}) per_count={:.6f} fov={:.2f} dt={:.4f} steps={} values=({:.3f}, {:.3f})", dx, dy,
+                        per_count, fov, dt, steps.count, g_photo_drag.x, g_photo_drag.y);
+        }
     }
     const uint64_t camera = ctx.r3.u64;
     for (int step = 0; step < steps.count; ++step) {
@@ -543,9 +545,12 @@ extern "C" REX_FUNC(rex_sub_8271FAC8) {
     constexpr uint32_t kWrapLow = 0x82010980, kWrapHigh = 0x82003A84;  // the two numbers it wraps +208 between
     larecomp::mouselook::MenuDragDiagOrbit(base);
     const uint32_t camera = ctx.r3.u32;
-    char movie[32] = {};
-    larecomp::keyboard::CurrentMovieName(movie, sizeof(movie));
-    if (camera && base[camera + kEnabled] && base[camera + kAcrossEnabled] && std::strcmp(movie, "GARAGEMOVIE") == 0 &&
+    const auto inGarageMovie = [] {
+        char movie[32] = {};
+        larecomp::keyboard::CurrentMovieName(movie, sizeof(movie));
+        return std::strcmp(movie, "GARAGEMOVIE") == 0;
+    };
+    if (camera && base[camera + kEnabled] && base[camera + kAcrossEnabled] && inGarageMovie() &&
         !larecomp::MenuMouseGarageCamera() && !PhotoSnapShotInFront(base)) {
         using Clock = std::chrono::steady_clock;
         static Clock::time_point last{};  // the camera tick's thread

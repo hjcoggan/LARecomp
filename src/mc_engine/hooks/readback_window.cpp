@@ -26,6 +26,7 @@
 #include "settings/larecomp_settings.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -41,7 +42,7 @@ constexpr const char* kReadbackFlags[] = {"d3d12_readback_resolve", "vulkan_read
 // expired" and its switch-off would lose the window, so all of it is under one
 // lock. A few calls a frame at most.
 std::mutex g_mutex;
-bool g_forced = false;  // this code turned the flag on and owes the switch-off
+std::atomic<bool> g_forced{false};  // this code turned the flag on and owes the switch-off
 std::array<int64_t, size_t(ReadbackClient::kCount)> g_deadline_ns{};
 
 int64_t NowNs() {
@@ -54,7 +55,8 @@ int64_t NowNs() {
 
 void HoldGlobalReadback(ReadbackClient client, int64_t hold_ns) {
     std::lock_guard lock(g_mutex);
-    if (!g_forced) {
+    const bool opening = !g_forced.load(std::memory_order_relaxed);
+    if (opening) {
         for (const char* flag : kReadbackFlags)
             if (larecomp::cvar::GetFlagByName(flag) == "true") return;  // the user's choice
         // Absent when no emulated GPU is loaded (the native renderers' no-CP
@@ -64,22 +66,24 @@ void HoldGlobalReadback(ReadbackClient client, int64_t hold_ns) {
         for (const char* flag : kReadbackFlags)
             any |= larecomp::cvar::SetFlagByName(flag, "true");
         if (!any) return;
-        g_forced = true;
     }
     int64_t& deadline = g_deadline_ns[size_t(client)];
     deadline = std::max(deadline, NowNs() + hold_ns);
+    if (opening) g_forced.store(true, std::memory_order_relaxed);
 }
 
 void TickGlobalReadback() {
+    // Idle frames need no lock. Recheck under the mutex in case another tick closed it.
+    if (!g_forced.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(g_mutex);
-    if (!g_forced) return;
+    if (!g_forced.load(std::memory_order_relaxed)) return;
     const int64_t now = NowNs();
     for (int64_t deadline : g_deadline_ns) {
         if (now < deadline) return;
     }
     for (const char* flag : kReadbackFlags)
         larecomp::cvar::SetFlagByName(flag, "false");
-    g_forced = false;
+    g_forced.store(false, std::memory_order_relaxed);
     g_deadline_ns.fill(0);
 }
 #else // REXGLUE_HAS_XEO3_TARGET
