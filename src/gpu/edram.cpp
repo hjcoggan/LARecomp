@@ -448,6 +448,7 @@ void EdramTargets::Shutdown() {
   // The GPU is idle and the heap goes next: the views die without handing
   // their slots back.
   framebuffers_.clear();
+  last_target_[0] = last_target_[1] = nullptr;
   targets_.clear();
   failed_.clear();
   ++change_serial_;
@@ -996,8 +997,8 @@ EdramTargets::Target* EdramTargets::Get(const EdramKey& key, uint32_t height, Sc
   }
   const uint32_t wanted =
       std::min(AlignUp(std::max<uint32_t>(height, 1), kHeightAlignment), kMaxExtent);
-  auto it = targets_.find(key);
-  if (it == targets_.end()) {
+  Target* found = Find(key);
+  if (!found) {
     if (std::find(failed_.begin(), failed_.end(), key) != failed_.end()) {
       return nullptr;
     }
@@ -1067,9 +1068,10 @@ EdramTargets::Target* EdramTargets::Get(const EdramKey& key, uint32_t height, Sc
                   size_bits ? ((size_bits >> 3) & 0x7FFFu) + 1 : 0u, height);
     }
     AssignOwner(*target);
-    it = targets_.emplace(key, std::move(target)).first;
+    found = targets_.emplace(key, std::move(target)).first->second.get();
+    last_target_[key.depth != 0] = found;
     if (larecomp::vinyl_trace::Enabled() && (key.pitch == 1040 || key.pitch == 1024)) {
-      const Target& made = *it->second;
+      const Target& made = *found;
       REXLOG_INFO("[vinyl-gpu] f={} gf={} t={} edram-create {} pitch={} fmt={} wanted={} "
                   "guest_wh={}x{} scale={} samples={} size_bits={:#x}",
                   frame_, larecomp::vinyl_trace::g_guest_frame.load(std::memory_order_relaxed),
@@ -1077,15 +1079,15 @@ EdramTargets::Target* EdramTargets::Get(const EdramKey& key, uint32_t height, Sc
                   wanted, made.width, made.height, made.scale, made.host_samples, size_bits);
     }
     if (larecomp::settings::mcla_gpu_ghost_log_interval.Get() != 0) {
-      const Target& made = *it->second;
+      const Target& made = *found;
       REXLOG_INFO("[gpu] ghost target create frame {} {} target {} texture {} height {} gen {}",
                   frame_, DescribeEdramKey(key), static_cast<const void*>(&made),
                   static_cast<const void*>(made.texture.get()), made.height, made.generation);
     }
-    Clear(*it->second, list);
+    Clear(*found, list);
     *framebuffer_unset = true;
   }
-  Target& t = *it->second;
+  Target& t = *found;
   t.last_frame = frame_;
   if (!t.texture) {
     // Released for want of video memory (Trim): made again at the size it had
@@ -1747,11 +1749,8 @@ void EdramTargets::BeginFrame(plume::RenderCommandList* list, uint32_t slot) {
   list->resetQueryPool(coverage_pools_[slot].get(), 0, coverage_pools_[slot]->getCount());
 }
 
-void EdramTargets::Transition(plume::RenderCommandList* list, Target& target,
-                              plume::RenderTextureLayout layout) {
-  if (target.layout == layout || !target.texture) {
-    return;
-  }
+void EdramTargets::RecordTransition(plume::RenderCommandList* list, Target& target,
+                                    plume::RenderTextureLayout layout) {
   const plume::RenderTextureBarrier barrier(target.texture.get(), layout);
   // A target read as a texture is read by the resolve passes (graphics) and by
   // the resolve memory's depth encode (compute).

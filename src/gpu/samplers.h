@@ -84,6 +84,8 @@ class Samplers {
   bool mirror_once_ = true;
   float lod_bias_limit_ = 0.0f;
   std::unordered_map<uint64_t, uint32_t> slots_;  // description key -> bindless slot
+  // Map elements survive rehash and are only removed at shutdown.
+  const decltype(slots_)::value_type* last_slot_ = nullptr;
   std::vector<std::unique_ptr<plume::RenderSampler>> samplers_;
   uint32_t reported_ = 0;
   // xenos::AnisoFilter forced on the descriptions that can take it, -1 = the

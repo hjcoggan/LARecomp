@@ -178,7 +178,7 @@ void DumpLevelTga(uint32_t serial, const TextureKey& key, uint32_t level, uint32
 void UpdateInheritedCells(ResolveCache::Product::Coverage& c, uint32_t level_width,
                           uint32_t level_height, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                           bool set) {
-  if (x1 <= x0 || y1 <= y0 || c.bits.empty()) {
+  if (x1 <= x0 || y1 <= y0 || c.bits.empty() || (!set && c.covered == 0)) {
     return;
   }
   const uint32_t ux0 = uint32_t(std::max(x0, 0)), uy0 = uint32_t(std::max(y0, 0));
@@ -1921,18 +1921,27 @@ ResolveCache::Summary ResolveCache::Execute(const ResolveRecord& r,
         const uint32_t cx0 = uint32_t(tx0) / 8, cy0 = uint32_t(ty0) / 8;
         const uint32_t cx1 = std::min((uint32_t(tx1) + 7) / 8, c.cells_x);
         const uint32_t cy1 = std::min((uint32_t(ty1) + 7) / 8, c.cells_y);
-        for (uint32_t cy = cy0; cy < cy1 && cx0 < cx1 && !c.complete(); ++cy) {
-          // Bits [begin, end) of the row, a word at a time.
-          size_t bit = size_t(cy) * c.cells_x + cx0;
-          const size_t end = size_t(cy) * c.cells_x + cx1;
-          while (bit < end) {
-            const uint32_t shift = uint32_t(bit & 63);
-            const size_t take = std::min<size_t>(64 - shift, end - bit);
-            const uint64_t mask = (take == 64 ? ~uint64_t(0) : ((uint64_t(1) << take) - 1)) << shift;
-            uint64_t& word = c.bits[bit >> 6];
-            c.covered += uint32_t(std::popcount(mask & ~word));
-            word |= mask;
-            bit += take;
+        if (!c.complete() && !cx0 && !cy0 && cx1 == c.cells_x && cy1 == c.cells_y) {
+          // A whole level needs no per-row masks or population counts. Leave padding untouched.
+          c.covered = c.cells_x * c.cells_y;
+          std::fill_n(c.bits.begin(), c.covered / 64, ~uint64_t(0));
+          if (const uint32_t tail = c.covered % 64) {
+            c.bits.back() |= (uint64_t(1) << tail) - 1;
+          }
+        } else {
+          for (uint32_t cy = cy0; cy < cy1 && cx0 < cx1 && !c.complete(); ++cy) {
+            // Bits [begin, end) of the row, a word at a time.
+            size_t bit = size_t(cy) * c.cells_x + cx0;
+            const size_t end = size_t(cy) * c.cells_x + cx1;
+            while (bit < end) {
+              const uint32_t shift = uint32_t(bit & 63);
+              const size_t take = std::min<size_t>(64 - shift, end - bit);
+              const uint64_t mask = (take == 64 ? ~uint64_t(0) : ((uint64_t(1) << take) - 1)) << shift;
+              uint64_t& word = c.bits[bit >> 6];
+              c.covered += uint32_t(std::popcount(mask & ~word));
+              word |= mask;
+              bit += take;
+            }
           }
         }
       }

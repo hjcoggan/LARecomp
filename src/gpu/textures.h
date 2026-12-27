@@ -473,6 +473,14 @@ class TextureCache {
   };
   // `known_ranges`: the key's guest ranges when the caller has them (TextureGuestRanges' answer),
   // so the layout is not computed again.
+  Entry* FindEntry(const TextureKey& key);
+  // Cache identity only. Bind and peek still check the entry's current state.
+  std::array<Entry*, 64> recent_entries_{};
+  Entry*& RecentEntry(const TextureKey& key) {
+    const uint32_t page = key.base_page ? key.base_page : key.mip_page;
+    return recent_entries_[(page * 0x9E3779B9u) >> 26];
+  }
+
   Entry* Create(const TextureKey& key, const TextureFetch& fetch, std::string* why,
                 const uint32_t (*known_ranges)[2] = nullptr);
   // Decodes every level into the frame's ring and records the copies. False:

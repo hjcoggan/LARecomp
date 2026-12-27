@@ -10,6 +10,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 #include "screen_frame.h"
 
@@ -31,6 +36,11 @@ inline constexpr uint32_t kNeedsDepthChain = (1u << kLinDepth) | (1u << kHizMin)
 
 // What a view needs.
 constexpr uint32_t ViewNeeds(View view) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_screen_view_needs(uint32_t(view));
+  }
+#endif
   switch (view) {
     case View::kLinDepth: return 1u << kLinDepth;
     case View::kHizMin: return 1u << kHizMin;
@@ -104,12 +114,24 @@ constexpr uint64_t HizBytes(uint32_t width, uint32_t height) {
 // at its high quality at any height (ao_size.h legacy_low), so the depth's traced size is often smaller than this; a reflection's colour at 1080p is the picture's own, and the car history,
 // which reads it pixel for pixel, can take it whole there. (ao_size::kHalfAboveLines is the same number: the test says so.)
 inline constexpr uint32_t kColourPostHalfAboveLines = 1080;
-constexpr uint32_t ColourPostEdge(uint32_t render_edge, bool half) { return half ? (render_edge + 1) / 2 : render_edge; }
+constexpr uint32_t ColourPostEdge(uint32_t render_edge, bool half) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_screen_colour_post_edge(render_edge, half);
+  }
+#endif
+  return half ? (render_edge + 1) / 2 : render_edge;
+}
 constexpr bool ColourPostIsHalf(uint32_t render_height) { return render_height > kColourPostHalfAboveLines; }
 
 // For rough reflections, build levels above zero only on demand. These are halved up to this limit and while the smaller dimension is greater than one.
 inline constexpr uint32_t kColourPostMipHalvings = 4;
 constexpr uint32_t ColourPostLevelCount(uint32_t width, uint32_t height, bool mips) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_screen_colour_post_level_count(width, height, mips);
+  }
+#endif
   if (!mips) {
     return 1;
   }
@@ -142,6 +164,11 @@ constexpr bool ColourPostWithMips(const Wants& wants, View view, uint32_t view_l
 inline constexpr uint32_t kColourMissingGraceFrames = 300;
 enum class ColourPartner : uint8_t { kFound, kEarly, kMissingTooLong };
 constexpr ColourPartner JudgeColourPartner(bool found, uint32_t missing_in_a_row) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return ColourPartner(la_screen_judge_colour_partner(found, missing_in_a_row));
+  }
+#endif
   if (found) return ColourPartner::kFound;
   return missing_in_a_row > kColourMissingGraceFrames ? ColourPartner::kMissingTooLong : ColourPartner::kEarly;
 }
@@ -149,6 +176,9 @@ constexpr ColourPartner JudgeColourPartner(bool found, uint32_t missing_in_a_row
 // The exposure bias as the camera carries it: the factor between the shaders' output and what the main colour target (and so colour_post) holds, 2^exp_bias (the main target's bias is 4: 16).
 // 1 where no draw has told it yet.
 inline float ExposureOf(int32_t exp_bias, bool known) {
+#ifdef LARECOMP_BLOOD
+  return la_screen_exposure_of(exp_bias, known);
+#else
   if (!known) {
     return 1.0f;
   }
@@ -157,6 +187,7 @@ inline float ExposureOf(int32_t exp_bias, bool known) {
   for (; e > 0; --e) f *= 2.0f;
   for (; e < 0; ++e) f *= 0.5f;
   return f;
+#endif
 }
 
 // --- the history ----------------------------------------------------------------------------------------------------------------------------
@@ -315,14 +346,24 @@ class Generation {
 
 // The C++ twin of hlsl/screen_hiz.hlsli.
 inline float StripMarks(float level0_depth) {
+#ifdef LARECOMP_BLOOD
+  return la_screen_strip_marks(level0_depth);
+#else
   uint32_t bits;
   std::memcpy(&bits, &level0_depth, sizeof(bits));
   bits &= ~kDepthMarkMask;
   float out;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
+#endif
 }
-inline float Min4(float a, float b, float c, float d) { return std::min(std::min(a, b), std::min(c, d)); }
+inline float Min4(float a, float b, float c, float d) {
+#ifdef LARECOMP_BLOOD
+  return la_screen_min4(a, b, c, d);
+#else
+  return std::min(std::min(a, b), std::min(c, d));
+#endif
+}
 
 // The four texels of the level below that texel (x, y) of a level takes, clamped inside the level below (`last_x`, `last_y`: its last column and row).
 struct Footprint {

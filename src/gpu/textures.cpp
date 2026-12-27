@@ -555,6 +555,7 @@ void TextureCache::Shutdown() {
     SetReplacement(*entry, nullptr);
     entry->views.Drop();
   }
+  recent_entries_.fill(nullptr);
   entries_.clear();
   for (auto& [hash, replacement] : replacements_) {
     if (replacement) {
@@ -667,6 +668,19 @@ TextureCache::Binding TextureCache::Fail(const TextureKey& key, const char* what
   }
   // Tried again next frame: what failed may be there by then (memory committed).
   return Binding{kNullTexture2DSlot, true};
+}
+
+TextureCache::Entry* TextureCache::FindEntry(const TextureKey& key) {
+  Entry*& recent = RecentEntry(key);
+  if (recent && recent->key == key) {
+    return recent;
+  }
+  const auto it = entries_.find(key);
+  if (it == entries_.end()) {
+    return nullptr;
+  }
+  recent = it->second.get();
+  return recent;
 }
 
 TextureCache::Binding TextureCache::Bind2D(const TextureFetch& fetch, Scale reader_scale,
@@ -926,8 +940,7 @@ TextureCache::Binding TextureCache::Bind2D(const TextureFetch& fetch, Scale read
     watch::Log(std::format("  bind {}: no product, not in the resolve memory: guest memory",
                            key.Describe()));
   }
-  auto it = entries_.find(key);
-  Entry* e = it != entries_.end() ? it->second.get() : nullptr;
+  Entry* e = FindEntry(key);
   if (!e) {
     std::string why;
     e = Create(key, fetch, &why);
@@ -1085,11 +1098,11 @@ uint32_t TextureCache::Peek2D(const TextureFetch& fetch) {
     const uint32_t slot = product->views.Slot(*device_, *heap_, *product->texture, product->format, key.levels(), host_swizzle, "resolve product view");
     return slot == kInvalidBindlessSlot ? kNullTexture2DSlot : (slot | gamma_bit);
   }
-  const auto it = entries_.find(key);
-  if (it == entries_.end()) {
+  Entry* entry = FindEntry(key);
+  if (!entry) {
     return kNullTexture2DSlot;
   }
-  Entry& e = *it->second;
+  Entry& e = *entry;
   if (TraceVinylKey(key) &&
       TraceVinylBind(key, frame_, 0x20000000u | (e.uploaded_version == e.version ? 1u : 0u) |
                                      (e.uploaded_version == 0 ? 2u : 0u) |
@@ -1162,6 +1175,7 @@ TextureCache::Entry* TextureCache::Create(const TextureKey& key, const TextureFe
   // that entry is the answer and this one is dropped, not yet registered anywhere (cache_insert.h).
   bool stored = false;
   Entry* raw = cache_insert::Held(entries_, key, std::move(entry), &stored);
+  RecentEntry(key) = raw;
   if (!stored) {
     return raw;
   }
@@ -1748,6 +1762,10 @@ uint64_t TextureCache::HashGuest(const Entry& e) {
 }
 
 void TextureCache::Destroy(Entry& e, bool for_shutdown) {
+  Entry*& recent = RecentEntry(e.key);
+  if (recent == &e) {
+    recent = nullptr;
+  }
   e.prefetch.reset();  // a worker may still hold it: the job keeps its own copy of the plan
   SetReplacement(e, nullptr);
   for (RegionIndex::Id& id : e.region_ids) {

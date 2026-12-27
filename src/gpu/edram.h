@@ -65,6 +65,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -329,8 +330,8 @@ class EdramTargets {
   // FollowsMsaaLevel's. A pipeline of such a draw is made again at the new level's sample count
   // (Pipelines::PrebuildForLevel).
   bool HostSamplesFollowLevel(const EdramKey& key, uint32_t size_bits) {
-    const auto it = targets_.find(key);
-    return it != targets_.end() ? it->second->msaa_follows : FollowsMsaaLevel(key, size_bits);
+    const Target* target = Find(key);
+    return target ? target->msaa_follows : FollowsMsaaLevel(key, size_bits);
   }
   // mcla_gpu_msaa as it reads now. `level`: 1 (off, or "1"), 2, 4 or 8 (the setting's, not yet
   // limited by the device); 2 for a value that is none of them (what the start used then).
@@ -355,14 +356,14 @@ class EdramTargets {
   // The host samples of `key`'s target: its own when it exists, otherwise
   // HostSamplesFor.
   uint32_t HostSamplesOf(const EdramKey& key, uint32_t size_bits) {
-    const auto it = targets_.find(key);
-    return it != targets_.end() ? it->second->host_samples : HostSamplesFor(key, size_bits);
+    const Target* target = Find(key);
+    return target ? target->host_samples : HostSamplesFor(key, size_bits);
   }
   // The scale of `key`'s target: its own when it exists, otherwise the one
   // ScaleForUse gives `key` and `size_bits`.
   Scale ScaleOf(const EdramKey& key, uint32_t size_bits) {
-    const auto it = targets_.find(key);
-    return it != targets_.end() ? it->second->scale : ScaleForUse(key, size_bits);
+    const Target* target = Find(key);
+    return target ? target->scale : ScaleForUse(key, size_bits);
   }
   // The scale a new target of `key` bound through a surface declared with `size_bits` gets: its
   // side view class's (side_views.h; the one in force, side_scales) when it is a member of one, else
@@ -512,8 +513,13 @@ class EdramTargets {
 
   // The target of `key` if it exists (nothing is created).
   Target* Find(const EdramKey& key) {
+    Target*& last = last_target_[key.depth != 0];
+    // EdramKey has a unique representation (guarded above), including the layer.
+    if (last && std::bit_cast<uint64_t>(last->key) == std::bit_cast<uint64_t>(key)) return last;
     const auto it = targets_.find(key);
-    return it == targets_.end() ? nullptr : it->second.get();
+    if (it == targets_.end()) return nullptr;
+    last = it->second.get();
+    return last;
   }
   const Target* Find(const EdramKey& key) const {
     const auto it = targets_.find(key);
@@ -544,9 +550,8 @@ class EdramTargets {
   }
   // The same for the identity `key`, when its target exists.
   void NoteDrawn(const EdramKey& key, uint64_t frame) {
-    const auto it = targets_.find(key);
-    if (it != targets_.end()) {
-      NoteDrawn(*it->second, frame);
+    if (Target* target = Find(key)) {
+      NoteDrawn(*target, frame);
     }
   }
   // Whether the target of `key` exists and was drawn into in each of the last
@@ -559,7 +564,9 @@ class EdramTargets {
 
   // Records a barrier moving `target` to `layout` when it is elsewhere.
   void Transition(plume::RenderCommandList* list, Target& target,
-                  plume::RenderTextureLayout layout);
+                  plume::RenderTextureLayout layout) {
+    if (target.layout != layout && target.texture) RecordTransition(list, target, layout);
+  }
 
   // The source of a direct texture copy transitions to COPY_SOURCE and back to SHADER_READ.
   void NoteCopyBarriers() { stats_.barriers += 2; }
@@ -781,6 +788,8 @@ class EdramTargets {
     uint32_t output_count = 0;
   };
 
+  void RecordTransition(plume::RenderCommandList* list, Target& target,
+                        plume::RenderTextureLayout layout);
   bool Create(Target& target, uint32_t height);
   // Whether a surface declared with `size_bits` is an image of the screen (IsScreenImage), asked
   // without counting or logging: a target made earlier is classified again when the scale changes.
@@ -850,6 +859,9 @@ class EdramTargets {
   Device* device_ = nullptr;
   FrameRing* frames_ = nullptr;
   BindlessHeap* heap_ = nullptr;
+  // Separate colour and depth hits survive alternating lookups. Trim and Retarget
+  // replace textures in place. Only Shutdown destroys the target records.
+  Target* last_target_[2] = {};
   std::unordered_map<EdramKey, std::unique_ptr<Target>, KeyHash> targets_;
   std::unordered_map<FramebufferKey, std::unique_ptr<plume::RenderFramebuffer>,
                      FramebufferKeyHash>

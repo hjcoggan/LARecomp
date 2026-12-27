@@ -135,6 +135,7 @@ bool Samplers::FrameSettingChanged() {
 }
 
 void Samplers::Shutdown() {
+  last_slot_ = nullptr;
   slots_.clear();
   samplers_.clear();
   device_ = nullptr;
@@ -173,8 +174,12 @@ uint32_t Samplers::Get(const uint32_t fetch_dwords[6], uint32_t mip_min, uint32_
   d.lod_bias = ar::EffectiveLodBias(ar::LodBiasUnits(fetch.lod_bias, extra_bias), lod_bias_limit_);
 
   const uint64_t key = d.Key();
+  if (last_slot_ && last_slot_->first == key) {
+    return last_slot_->second;
+  }
   const auto it = slots_.find(key);
   if (it != slots_.end()) {
+    last_slot_ = &*it;
     return it->second;
   }
 
@@ -231,11 +236,11 @@ uint32_t Samplers::Get(const uint32_t fetch_dwords[6], uint32_t mip_min, uint32_
       REXLOG_ERROR("[gpu] sampler for fetch {:08X} {:08X} could not be made; linear wrap is used",
                    fetch_dwords[3], fetch_dwords[4]);
     }
-    slots_.emplace(key, kSamplerLinearWrap);
+    last_slot_ = &*slots_.emplace(key, kSamplerLinearWrap).first;
     return kSamplerLinearWrap;
   }
   samplers_.push_back(std::move(sampler));
-  slots_.emplace(key, slot);
+  last_slot_ = &*slots_.emplace(key, slot).first;
   return slot;
 }
 

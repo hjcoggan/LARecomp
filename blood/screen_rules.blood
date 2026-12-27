@@ -1,0 +1,105 @@
+/// Shared screen-space products, matching screen_rules.h.
+namespace screen_rules
+
+/// View ordinals and product bits follow screen_frame.h.
+@export("la_screen_view_needs")
+pub fn la_screen_view_needs(view: u32) -> u32 {
+    if view == 1 || view == 5 { return 1 }
+    if view == 2 { return 4 }
+    if view == 3 { return 5 }
+    if view == 4 { return 8 }
+    if view == 6 { return 32 }
+    if view == 7 { return 64 }
+    0
+}
+
+@export("la_screen_colour_post_edge")
+pub fn la_screen_colour_post_edge(render_edge: u32, half: bool) -> u32 {
+    if !half { return render_edge }
+    if render_edge == 0xffffffff { return 0 }
+    (render_edge + 1) / 2
+}
+
+@export("la_screen_colour_post_level_count")
+pub fn la_screen_colour_post_level_count(width: u32, height: u32, mips: bool) -> u32 {
+    if !mips { return 1 }
+    let smaller = width
+    if height < smaller { smaller = height }
+    let levels: u32 = 1
+    while levels <= 4 && smaller > 1 {
+        smaller = la_screen_colour_post_edge(smaller, true)
+        levels += 1
+    }
+    levels
+}
+
+/// Found, early, missing too long.
+@export("la_screen_judge_colour_partner")
+pub fn la_screen_judge_colour_partner(found: bool, missing_in_a_row: u32) -> u32 {
+    if found { return 0 }
+    if missing_in_a_row > 300 { return 2 }
+    1
+}
+
+@export("la_screen_exposure_of")
+pub fn la_screen_exposure_of(exp_bias: i32, known: bool) -> f32 {
+    if !known { return 1.0 }
+    let bias = exp_bias
+    if bias < -24 { bias = -24 }
+    if bias > 24 { bias = 24 }
+    f32.from_bits((bias + 127).to_u32() << 23)
+}
+
+/// Clear the three low bits of kDepthMarkMask.
+@export("la_screen_strip_marks")
+pub fn la_screen_strip_marks(level0_depth: f32) -> f32 {
+    f32.from_bits(level0_depth.to_bits() & 0xfffffff8)
+}
+
+/// std::min keeps the left operand on ties and unordered comparisons.
+priv fn min_pair(a: f32, b: f32) -> f32 {
+    if b < a { return b }
+    a
+}
+
+@export("la_screen_min4")
+pub fn la_screen_min4(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    min_pair(min_pair(a, b), min_pair(c, d))
+}
+
+test "screen views request only their products" {
+    assert la_screen_view_needs(0) == 0
+    assert la_screen_view_needs(3) == 5
+    assert la_screen_view_needs(5) == 1
+    assert la_screen_view_needs(8) == 0
+}
+
+test "colour captures round up and stop after four halvings" {
+    assert la_screen_colour_post_edge(5, false) == 5
+    assert la_screen_colour_post_edge(5, true) == 3
+    assert la_screen_colour_post_edge(0xffffffff, true) == 0
+    assert la_screen_colour_post_level_count(64, 64, false) == 1
+    assert la_screen_colour_post_level_count(64, 5, true) == 4
+    assert la_screen_colour_post_level_count(64, 64, true) == 5
+}
+
+test "colour partner grace includes frame 300" {
+    assert la_screen_judge_colour_partner(true, 301) == 0
+    assert la_screen_judge_colour_partner(false, 300) == 1
+    assert la_screen_judge_colour_partner(false, 301) == 2
+}
+
+test "exposure defaults to unity and clamps the bias" {
+    assert la_screen_exposure_of(4, false) == 1.0
+    assert la_screen_exposure_of(4, true) == 16.0
+    assert la_screen_exposure_of(-25, true).to_bits() == 0x33800000
+    assert la_screen_exposure_of(25, true) == 16777216.0
+}
+
+test "Hi-Z clears marks and preserves left minima" {
+    assert la_screen_strip_marks(f32.from_bits(15)).to_bits() == 8
+    let nan = f32.from_bits(0x7fc00001)
+    assert la_screen_min4(nan, 1.0, 2.0, 3.0).to_bits() == 0x7fc00001
+    assert la_screen_min4(2.0, 3.0, nan, 1.0) == 2.0
+    assert la_screen_min4(f32.from_bits(0x80000000), 0.0, 1.0, 2.0).to_bits() == 0x80000000
+}
