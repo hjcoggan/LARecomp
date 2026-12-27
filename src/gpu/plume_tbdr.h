@@ -36,6 +36,8 @@
 
 #include <vulkan/vulkan.h>
 #ifdef LARECOMP_BLOOD
+#include <cstddef>
+#include <type_traits>
 #include "la_blood.h"
 #endif
 
@@ -165,11 +167,28 @@ struct ListState {
   std::vector<Entry> pending;
   ClearStats stats;
 
+#ifdef LARECOMP_BLOOD
+  // Blood reads the leading pointer as a little-endian key and swaps whole records.
+  static_assert(sizeof(const void*) == sizeof(uint64_t) && offsetof(Entry, tex) == 0);
+  static_assert(std::is_standard_layout_v<Entry> && std::is_trivially_copyable_v<Entry>);
+#if defined(__BYTE_ORDER__)
+  static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+#endif
+#endif
+
   PendingClear* Find(const void* tex) {
+#ifdef LARECOMP_BLOOD
+    if (pending.empty()) return nullptr;
+    const auto slot = la_tbdr_find_idx(reinterpret_cast<const uint8_t*>(pending.data()),
+                                       pending.size() * sizeof(Entry), sizeof(Entry),
+                                       reinterpret_cast<uintptr_t>(tex));
+    return slot < pending.size() ? &pending[slot].clear : nullptr;
+#else
     for (auto& e : pending) {
       if (e.tex == tex) return &e.clear;
     }
     return nullptr;
+#endif
   }
 
   PendingClear& GetOrAdd(const void* tex) {
@@ -179,6 +198,17 @@ struct ListState {
   }
 
   bool Take(const void* tex, PendingClear* out) {
+#ifdef LARECOMP_BLOOD
+    if (pending.empty()) return false;
+    if (!la_tbdr_take_swap(reinterpret_cast<uint8_t*>(pending.data()),
+                           pending.size() * sizeof(Entry), sizeof(Entry),
+                           reinterpret_cast<uintptr_t>(tex))) {
+      return false;
+    }
+    if (out) *out = pending.back().clear;
+    pending.pop_back();
+    return true;
+#else
     for (size_t i = 0; i < pending.size(); ++i) {
       if (pending[i].tex == tex) {
         if (out) *out = pending[i].clear;
@@ -188,6 +218,7 @@ struct ListState {
       }
     }
     return false;
+#endif
   }
 
   void Erase(const void* tex) { Take(tex, nullptr); }

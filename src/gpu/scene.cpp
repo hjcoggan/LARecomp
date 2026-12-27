@@ -2592,17 +2592,20 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
   if (temporal_ && temporal_->active()) {
     NoteTemporal(view, banks, d, shared);
   }
-  if (!UploadConstants(r.device, banks, shared, d)) {
-    return Skip::kUpload;
-  }
-  if (cut_blur_pending_ && r.ps_identity == temporal::kAnchorPs && r.vs_identity == temporal::kAnchorVs) {
-    NeutralizeAnchorBlur(banks, d);
-  }
+  // A packed span already contains the entire shared prefix. A variant with
+  // no extra windows leaves the span empty, so UploadConstants supplies it.
+  d.shared_constants = {};
   // The variant pack's features that read constants after the shared block (the sun shadow collector's soft lookup 16 bytes, the car paint's
   // self-reflection and the chrome's 112, the UI sharpening 16 ...): one span with the shared constants and the blocks, each where the chain
   // puts it for this draw's features (the pipeline's word: the G-buffer's stage is in the pipeline's key only, d.key stays the guest's).
   if (pipeline_key.ps_variant >= ShaderStore::kFirstPackedVariant && !UploadVariantConstants(banks, shared, d, pipeline_key.ps_variant)) {
     return Skip::kUpload;
+  }
+  if (!UploadConstants(r.device, banks, shared, d)) {
+    return Skip::kUpload;
+  }
+  if (cut_blur_pending_ && r.ps_identity == temporal::kAnchorPs && r.vs_identity == temporal::kAnchorVs) {
+    NeutralizeAnchorBlur(banks, d);
   }
   if (d.hdr_action == HdrToneMap::Action::kToneMap) {
     const bool tone_curve = chain::HasFeature(pipeline_key.ps_variant, sp::kFeatureToneCurve);
@@ -3238,6 +3241,11 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
     ++window_.constant_uploads;
     window_.upload_bytes += guest::kConstantBankBytes;
   }
+  d.vs_constants = u.vs;
+  d.ps_constants = u.ps;
+  if (d.shared_constants) {
+    return true;
+  }
   if (!last_shared_span_ || std::memcmp(&last_shared_, &shared, sizeof(shared)) != 0) {
     UploadSpan span = upload_->Allocate(slot_, sizeof(SharedConstants), kConstantAlignment);
     if (!span) {
@@ -3249,8 +3257,6 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
     ++window_.shared_uploads;
     window_.upload_bytes += sizeof(SharedConstants);
   }
-  d.vs_constants = u.vs;
-  d.ps_constants = u.ps;
   d.shared_constants = last_shared_span_;
   return true;
 }

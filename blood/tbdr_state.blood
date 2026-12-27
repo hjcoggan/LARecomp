@@ -1,0 +1,65 @@
+/// Each record starts with a little-endian 64-bit texture key. The remaining
+/// bytes are opaque to Blood and move with the key on removal.
+namespace tbdr_state
+
+/// Return the matching slot or the append position. Reject malformed records.
+@export("la_tbdr_find_idx")
+pub fn la_tbdr_find_idx(records: [u8], stride: u64, key: u64) -> u64 {
+    if stride < 8 || records.len() % stride != 0 { return 0xffffffffffffffff }
+    let offset: u64 = 0
+    let slot: u64 = 0
+    while offset < records.len() {
+        let value = records[offset].to_u64() |
+            (records[offset + 1].to_u64() << 8) |
+            (records[offset + 2].to_u64() << 16) |
+            (records[offset + 3].to_u64() << 24) |
+            (records[offset + 4].to_u64() << 32) |
+            (records[offset + 5].to_u64() << 40) |
+            (records[offset + 6].to_u64() << 48) |
+            (records[offset + 7].to_u64() << 56)
+        if value == key { return slot }
+        offset += stride
+        slot += 1
+    }
+    slot
+}
+
+/// Move the requested record to the tail for the caller to consume and pop.
+@export("la_tbdr_take_swap")
+pub fn la_tbdr_take_swap(mut records: [u8], stride: u64, key: u64) -> bool {
+    let slot = la_tbdr_find_idx(records, stride, key)
+    if slot == 0xffffffffffffffff || slot >= records.len() / stride { return false }
+    let start = slot * stride
+    let last = records.len() - stride
+    if start == last { return true }
+    let i: u64 = 0
+    while i < stride {
+        let tmp = records[start + i]
+        records[start + i] = records[last + i]
+        records[last + i] = tmp
+        i += 1
+    }
+    true
+}
+
+test "lookup, append position and swap with opaque payload" {
+    let rows: [u8; 18] = [0; 18]
+    rows[7] = 128
+    rows[8] = 17
+    rows[17] = 42
+    assert la_tbdr_find_idx(rows, 9, 0) == 1
+    assert la_tbdr_find_idx(rows, 9, 1) == 2
+    assert !la_tbdr_take_swap(mut rows, 9, 1)
+    assert la_tbdr_take_swap(mut rows, 9, 0x8000000000000000)
+    assert rows[8] == 42 && rows[17] == 17
+    assert la_tbdr_find_idx(rows, 9, 0) == 0
+    assert la_tbdr_take_swap(mut rows, 9, 0x8000000000000000)
+    assert rows[8] == 42 && rows[17] == 17
+}
+
+test "reject short or partial records" {
+    let rows: [u8; 9] = [0; 9]
+    assert !la_tbdr_take_swap(mut rows, 0, 0)
+    assert !la_tbdr_take_swap(mut rows, 3, 0)
+    assert !la_tbdr_take_swap(mut rows, 8, 0)
+}
