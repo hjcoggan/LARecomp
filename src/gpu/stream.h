@@ -24,7 +24,7 @@
 //
 // Consumer: the render thread. It reads up to the published tail, optionally spins
 // briefly when it is empty, then sleeps on a condition with the idle period as
-// timeout. Space is returned record by record.
+// timeout. Space is returned in batches or when a producer waits.
 //
 // Ordering: record bytes are written before the release store of the
 // published tail and read after its acquire load. The sleeping/waiting flags
@@ -126,11 +126,8 @@ class CommandStream {
    private:
     CommandStream& stream_;
     std::unique_lock<ProducerLock> lock_;
-    uint64_t record_at_ = 0;  // ring position of the header
-    uint64_t record_offset_ = 0;  // the same position within the buffer (record_at_ % capacity)
-    uint32_t record_size_ = 0;
-    RecordType type_ = RecordType::kPad;
-    bool begun_ = false;
+    // The lock keeps tail_ and tail_offset_ at the reservation until Commit.
+    uint32_t record_size_ = 0;  // zero when there is no reservation
   };
 
   // Blocks until the record `sequence` was executed, or the stream stopped. Polls for about 100 us
@@ -174,8 +171,8 @@ class CommandStream {
 
   // The members are grouped by who writes them, each group on its own cache
   // line. The producer writes its cursors at every record while the consumer
-  // polls published_tail_ in its idle spin and the producer reads head_ at
-  // every record; with all of them on one or two lines each record moved the
+  // polls published_tail_ in its idle spin and the producer occasionally
+  // refreshes its cached head; with all of them on one or two lines each record moved the
   // line between the two cores.
   static constexpr size_t kCacheLine = 64;
 
@@ -185,12 +182,13 @@ class CommandStream {
 
   // Producer state, guarded by producer_lock_.
   alignas(kCacheLine) ProducerLock producer_lock_;
+  uint32_t unpublished_records_ = 0;
+  uint64_t cached_head_ = 0;  // acquired lower bound on released space
   uint64_t tail_ = 0;  // next free byte
   // tail_ % capacity_, kept beside it: the producer needs the offset at every record, and the
   // remainder of a 64-bit division by a value only known at run time was three divisions a draw.
   uint64_t tail_offset_ = 0;
   uint64_t next_sequence_ = 1;
-  uint32_t unpublished_records_ = 0;
   uint64_t unpublished_bytes_ = 0;
   // A Publish found the consumer asleep and woke it, and no later look found it awake. While set,
   // the next records do not wake it again (Commit).
@@ -213,6 +211,7 @@ class CommandStream {
   alignas(kCacheLine) uint64_t read_ = 0;
   uint64_t read_offset_ = 0;  // read_ % capacity_, kept beside it (Next and Release)
   uint64_t released_ = 0;
+  uint64_t cached_tail_ = 0;  // acquired end of the current batch
   std::atomic<uint64_t> consumer_wakes_{0};
   // Presents waiting for execution: stored by the consumer, read by the waiter.
   std::atomic<uint64_t> executed_sequence_{0};

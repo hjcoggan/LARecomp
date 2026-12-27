@@ -66,22 +66,6 @@ void BufferHeap::BoundaryMap::Rehash(size_t capacity) {
   }
 }
 
-uint32_t BufferHeap::BoundaryMap::Find(uint64_t key) const {
-  if (slots.empty()) {
-    return kInvalidNode;
-  }
-  const size_t mask = slots.size() - 1;
-  for (size_t i = Home(key);; i = (i + 1) & mask) {
-    const Slot& s = slots[i];
-    if (s.key == key) {
-      return s.value;
-    }
-    if (s.key == kEmpty) {
-      return kInvalidNode;
-    }
-  }
-}
-
 void BufferHeap::BoundaryMap::Insert(uint64_t key, uint32_t value) {
   if ((count + tombstones + 1) * 2 > slots.size()) {
     size_t capacity = slots.empty() ? 64 : slots.size();
@@ -114,21 +98,22 @@ void BufferHeap::BoundaryMap::SetExisting(uint64_t key, uint32_t value) {
   }
 }
 
-void BufferHeap::BoundaryMap::Erase(uint64_t key) {
+uint32_t BufferHeap::BoundaryMap::Erase(uint64_t key) {
   if (slots.empty()) {
-    return;
+    return kInvalidNode;
   }
   const size_t mask = slots.size() - 1;
   for (size_t i = Home(key);; i = (i + 1) & mask) {
     Slot& s = slots[i];
     if (s.key == key) {
-      s = Slot{kTombstone, kInvalidNode};
+      const uint32_t id = s.value;
+      s.key = kTombstone;
       --count;
       ++tombstones;
-      return;
+      return id;
     }
     if (s.key == kEmpty) {
-      return;
+      return kInvalidNode;
     }
   }
 }
@@ -338,15 +323,21 @@ BufferHeap::Allocation BufferHeap::Allocate(uint64_t size) {
   const uint32_t page_index = node.page;
   const uint64_t offset = node.offset;
   const uint64_t remaining = node.length - length;
-  UnlinkBucket(node_id);
   free_by_start_.Erase(BoundaryMap::MakeKey(page_index, offset));
   if (remaining > 0) {
     node.offset = offset + length;
     node.length = remaining;
-    LinkBucket(node_id);
+    // A shrinking head stays first if it still meets its bucket's lower bound.
+    // Interior fits must move to the front even when the bucket is unchanged.
+    if (node_prevs_[node_id] != kInvalidNode ||
+        remaining < (kAlignment << node_buckets_[node_id])) {
+      UnlinkBucket(node_id);
+      LinkBucket(node_id);
+    }
     free_by_start_.Insert(BoundaryMap::MakeKey(page_index, node.offset), node_id);
     // free_by_end_ for (page_index, offset + length + remaining) remains valid.
   } else {
+    UnlinkBucket(node_id);
     free_by_end_.Erase(BoundaryMap::MakeKey(page_index, offset + length));
     ReleaseNode(node_id);
   }
@@ -374,8 +365,9 @@ void BufferHeap::Release(uint32_t page_index, uint64_t offset, uint64_t length) 
   }
   const uint64_t start = offset;
   const uint64_t end = offset + length;
-  const uint32_t left_id = free_by_end_.Find(BoundaryMap::MakeKey(page_index, start));
-  const uint32_t right_id = free_by_start_.Find(BoundaryMap::MakeKey(page_index, end));
+  // Both adjacent boundaries disappear on a merge. Probe each map only once.
+  const uint32_t left_id = free_by_end_.Erase(BoundaryMap::MakeKey(page_index, start));
+  const uint32_t right_id = free_by_start_.Erase(BoundaryMap::MakeKey(page_index, end));
 
   if (left_id != kInvalidNode && right_id != kInvalidNode) {
     FreeNode& left = nodes_[left_id];
@@ -383,8 +375,6 @@ void BufferHeap::Release(uint32_t page_index, uint64_t offset, uint64_t length) 
     const uint64_t right_end = right.offset + right.length;
     UnlinkBucket(left_id);
     UnlinkBucket(right_id);
-    free_by_end_.Erase(BoundaryMap::MakeKey(page_index, start));
-    free_by_start_.Erase(BoundaryMap::MakeKey(page_index, end));
     left.length = right_end - left.offset;
     free_by_end_.SetExisting(BoundaryMap::MakeKey(page_index, right_end), left_id);
     ReleaseNode(right_id);
@@ -394,7 +384,6 @@ void BufferHeap::Release(uint32_t page_index, uint64_t offset, uint64_t length) 
   if (left_id != kInvalidNode) {
     FreeNode& left = nodes_[left_id];
     UnlinkBucket(left_id);
-    free_by_end_.Erase(BoundaryMap::MakeKey(page_index, start));
     left.length = end - left.offset;
     free_by_end_.Insert(BoundaryMap::MakeKey(page_index, end), left_id);
     LinkBucket(left_id);
@@ -404,7 +393,6 @@ void BufferHeap::Release(uint32_t page_index, uint64_t offset, uint64_t length) 
     FreeNode& right = nodes_[right_id];
     const uint64_t right_end = right.offset + right.length;
     UnlinkBucket(right_id);
-    free_by_start_.Erase(BoundaryMap::MakeKey(page_index, end));
     right.offset = start;
     right.length = right_end - start;
     free_by_start_.Insert(BoundaryMap::MakeKey(page_index, start), right_id);

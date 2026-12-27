@@ -121,12 +121,10 @@ class UploadRing {
     if (size == 0 || size > kChunkSize || !ValidAlignment(alignment)) {
       return AllocateSlow(slot, size, alignment);
     }
-    Slot& s = slots_[slot];
-    while (s.current < s.chunks.size()) {
-      if (const UploadSpan span = AllocateFromChunk(s.chunks[s.current], size, alignment)) {
+    if (Chunk* current = slots_[slot].current) {
+      if (const UploadSpan span = AllocateFromChunk(*current, size, alignment)) [[likely]] {
         return span;
       }
-      ++s.current;
     }
     return AllocateSlow(slot, size, alignment);
   }
@@ -139,11 +137,8 @@ class UploadRing {
         !ValidAlignment(alignment)) {
       return {};
     }
-    Slot& s = slots_[slot];
-    if (s.current >= s.chunks.size()) {
-      return {};
-    }
-    return AllocateFromChunk(s.chunks[s.current], size, alignment);
+    Chunk* current = slots_[slot].current;
+    return current ? AllocateFromChunk(*current, size, alignment) : UploadSpan{};
   }
 
   // After the FrameRing waited `slot`'s fence: everything allocated from it is
@@ -166,7 +161,8 @@ class UploadRing {
   };
   struct Slot {
     std::vector<Chunk> chunks;
-    size_t current = 0;
+    // Null when exhausted. Refresh after every chunks push or reset.
+    Chunk* current = nullptr;
     std::vector<Chunk> oversized;  // one-frame chunks for requests > kChunkSize
   };
 
@@ -183,7 +179,7 @@ class UploadRing {
   static UploadSpan AllocateFromChunk(Chunk& chunk, uint64_t size, uint64_t alignment) {
     const uint64_t offset = (chunk.used + alignment - 1) & ~(alignment - 1);
     const uint64_t end = offset + size;
-    if (end > chunk.size) {
+    if (end > kChunkSize) {
       return {};
     }
     chunk.used = end;

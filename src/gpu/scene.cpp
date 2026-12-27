@@ -13,6 +13,7 @@
 #include <cstring>
 #include <format>
 #include <string_view>
+#include <type_traits>
 
 #include "settings/larecomp_settings.h"
 #include <rex/xenos/texture.h>
@@ -235,19 +236,31 @@ bool StencilReplacesAll(const XenosState& s) {
 
 // The recording state a draw would set equals what the list holds.
 bool SameViewport(const plume::RenderViewport& a, const plume::RenderViewport& b) {
-  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
-         a.minDepth == b.minDepth && a.maxDepth == b.maxDepth;
+  // Let Clang vectorize the independent comparisons. Float equality preserves signed zero and NaN behavior.
+  return unsigned(a.x == b.x) & unsigned(a.y == b.y) & unsigned(a.width == b.width) &
+         unsigned(a.height == b.height) & unsigned(a.minDepth == b.minDepth) & unsigned(a.maxDepth == b.maxDepth);
 }
 
 bool SameRect(const plume::RenderRect& a, const plume::RenderRect& b) {
-  return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+  static_assert(sizeof(plume::RenderRect) == 4 * sizeof(int32_t));
+  return std::memcmp(&a, &b, sizeof(a)) == 0;
 }
 
 bool SameBuffer(const plume::RenderBufferReference& a, const plume::RenderBufferReference& b) {
   return a.ref == b.ref && a.offset == b.offset;
 }
 
+bool SameInputSlot(const plume::RenderInputSlot& a, const plume::RenderInputSlot& b) {
+  if constexpr (std::has_unique_object_representations_v<plume::RenderInputSlot>) {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+  }
+  return a.index == b.index && a.stride == b.stride && a.classification == b.classification;
+}
+
 bool SameIndexBuffer(const plume::RenderIndexBufferView& a, const plume::RenderIndexBufferView& b) {
+  if constexpr (std::has_unique_object_representations_v<plume::RenderIndexBufferView>) {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+  }
   return SameBuffer(a.buffer, b.buffer) && a.size == b.size && a.format == b.format;
 }
 
@@ -822,8 +835,7 @@ void Scene::ListState::BindVertexBuffers(plume::RenderCommandList* list, const D
                                          const plume::RenderInputSlot* slots) {
   const auto unchanged = [&](uint32_t i) {
     return SameBuffer(vertex_views[i].buffer, g.vertex_views[i].buffer) &&
-           vertex_views[i].size == g.vertex_views[i].size && vertex_slots[i].index == slots[i].index &&
-           vertex_slots[i].stride == slots[i].stride && vertex_slots[i].classification == slots[i].classification;
+           vertex_views[i].size == g.vertex_views[i].size && SameInputSlot(vertex_slots[i], slots[i]);
   };
   const uint32_t previous = vertex_slot_count;
   vertex_slot_count = g.slot_count;

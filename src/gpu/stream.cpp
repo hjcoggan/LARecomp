@@ -156,6 +156,8 @@ bool CommandStream::Initialize(uint32_t capacity) {
     return false;
   }
   capacity_ = capacity;
+  cached_head_ = 0;
+  cached_tail_ = 0;
   tail_ = 0;
   tail_offset_ = 0;
   next_sequence_ = 1;
@@ -189,7 +191,7 @@ void CommandStream::Stop() {
 
 uint8_t* CommandStream::Writer::Begin(RecordType type, uint32_t payload_bytes) {
   CommandStream& s = stream_;
-  if (begun_ || type == RecordType::kPad || !s.buffer_ || s.stopped()) {
+  if (record_size_ || type == RecordType::kPad || !s.buffer_ || s.stopped()) {
     return nullptr;
   }
   if (payload_bytes > s.max_payload()) {
@@ -203,7 +205,10 @@ uint8_t* CommandStream::Writer::Begin(RecordType type, uint32_t payload_bytes) {
   uint64_t offset = s.tail_offset_;  // at % capacity_
   const uint64_t pad = offset + size > s.capacity_ ? s.capacity_ - offset : 0;
   const uint64_t end = at + pad + size;
-  if (end - s.head_.load(std::memory_order_acquire) > s.capacity_) {
+  if (end - s.cached_head_ > s.capacity_) {
+    s.cached_head_ = s.head_.load(std::memory_order_acquire);
+  }
+  if (end - s.cached_head_ > s.capacity_) {
     if (!s.WaitForSpaceSlow(lock_, end)) {
       return nullptr;
     }
@@ -225,34 +230,31 @@ uint8_t* CommandStream::Writer::Begin(RecordType type, uint32_t payload_bytes) {
   *header = RecordHeader{};
   header->size = size;
   header->type = type;
-  record_at_ = at;
-  record_offset_ = offset;
   record_size_ = size;
-  type_ = type;
-  begun_ = true;
   return reinterpret_cast<uint8_t*>(header + 1);
 }
 
 uint64_t CommandStream::Writer::Commit(Publication publication) {
-  if (!begun_) {
+  const uint32_t size = record_size_;
+  if (size == 0) {
     return 0;
   }
-  begun_ = false;
+  record_size_ = 0;
   CommandStream& s = stream_;
-  auto* header = reinterpret_cast<RecordHeader*>(s.buffer_.get() + record_offset_);
+  auto* header = reinterpret_cast<RecordHeader*>(s.buffer_.get() + s.tail_offset_);
   const uint64_t sequence = s.next_sequence_++;
   header->sequence = sequence;
   header->flags = publication == Publication::kWaited ? kRecordSync : 0;
-  s.tail_ = record_at_ + record_size_;
+  s.tail_ += size;
   // A record never crosses the end of the buffer (Begin pads first), so the offset after it is
   // at most the capacity, and exactly the capacity means the start.
-  const uint64_t next_offset = record_offset_ + record_size_;
+  const uint64_t next_offset = s.tail_offset_ + size;
   s.tail_offset_ = next_offset == s.capacity_ ? 0 : next_offset;
   ++s.unpublished_records_;
-  s.unpublished_bytes_ += record_size_;
+  s.unpublished_bytes_ += size;
   // One writer at a time (this writer holds producer_lock_): a plain load and
   // store give what the locked add gave, and cost less.
-  s.bytes_written_.store(s.bytes_written_.load(std::memory_order_relaxed) + record_size_,
+  s.bytes_written_.store(s.bytes_written_.load(std::memory_order_relaxed) + size,
                          std::memory_order_relaxed);
   if (publication != Publication::kBatched || s.unpublished_records_ >= kPublishRecords ||
       s.unpublished_bytes_ >= kPublishBytes) {
@@ -347,14 +349,14 @@ void CommandStream::WaitExecuted(uint64_t sequence) {
 
 const RecordHeader* CommandStream::Next() {
   for (;;) {
-    const uint64_t published = published_tail_.load(std::memory_order_acquire);
-    if (read_ == published) {
-      return nullptr;
+    if (read_ == cached_tail_) {
+      cached_tail_ = published_tail_.load(std::memory_order_acquire);
+      if (read_ == cached_tail_) return nullptr;
     }
     const uint64_t offset = read_offset_;  // read_ % capacity_
     const auto* header = reinterpret_cast<const RecordHeader*>(buffer_.get() + offset);
     if (header->size < sizeof(RecordHeader) || header->size % kRecordAlignment != 0 ||
-        offset + header->size > capacity_ || read_ + header->size > published) {
+        offset + header->size > capacity_ || read_ + header->size > cached_tail_) {
       // Only a bug in this file can get here. Stopping is the only safe answer:
       // every later record would be read from the wrong place.
       REXLOG_ERROR("[gpu] command stream: corrupt record at {} (size {}, type {}); stopping",
@@ -409,13 +411,8 @@ void CommandStream::Release(const RecordHeader* record) {
   if (read_offset_ >= capacity_) {
     read_offset_ -= capacity_;
   }
-  // head_ bounds the producers' free space and they read it at every record:
-  // stored at every record, its cache line moved between the two cores twice
-  // a record. It is stored once kReleaseBytes went by,
-  // at once when a producer waits for space (it then waits on the consumer,
-  // which is behind and still has records to run), and before the consumer
-  // waits for work (WaitForWork). Space runs out only with the consumer far
-  // behind, never within kReleaseBytes of it.
+  // Batch head updates unless a producer is waiting. WaitForWork also
+  // returns any remaining space before the consumer sleeps.
   if (read_ - released_ >= kReleaseBytes || producer_waiting_.load(std::memory_order_seq_cst)) {
     ReleaseNow();
   }

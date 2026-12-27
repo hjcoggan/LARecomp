@@ -117,10 +117,9 @@ class BufferHeap {
     size_t Home(uint64_t key) const { return size_t((key * 0x9E3779B97F4A7C15ull) >> shift); }
     void Clear();
     void Rehash(size_t capacity);
-    uint32_t Find(uint64_t key) const;
     void Insert(uint64_t key, uint32_t value);
     void SetExisting(uint64_t key, uint32_t value);
-    void Erase(uint64_t key);
+    uint32_t Erase(uint64_t key);  // Returns the removed node or kInvalidNode.
   };
 
   uint32_t AllocNode(uint32_t page, uint64_t offset, uint64_t length);

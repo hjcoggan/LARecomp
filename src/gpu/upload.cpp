@@ -37,6 +37,7 @@ bool UploadRing::Initialize(Device& device) {
       return false;
     }
     slots_[i].chunks.push_back(std::move(chunk));
+    slots_[i].current = slots_[i].chunks.data();
   }
   // The spares are not needed to start: a device that cannot give them now is asked again at a
   // quiet frame (RefillSpare).
@@ -189,6 +190,17 @@ UploadSpan UploadRing::AllocateSlow(uint32_t slot, uint64_t size, uint64_t align
     return {c.buffer.get(), 0, c.cpu, size, c.device_address};
   }
 
+  // Allocate already tried the current chunk. Only scan successors on overflow.
+  if (s.current) {
+    const auto end = s.chunks.data() + s.chunks.size();
+    while (++s.current != end) {
+      if (const UploadSpan span = AllocateFromChunk(*s.current, size, alignment)) {
+        return span;
+      }
+    }
+    s.current = nullptr;
+  }
+
   Chunk chunk;
   if (!spares_.empty()) {
     // The chunks were made ahead (see the top of upload.h): taking one is a move.
@@ -201,7 +213,7 @@ UploadSpan UploadRing::AllocateSlow(uint32_t slot, uint64_t size, uint64_t align
   last_spare_take_ = resets_;
   chunk.used = size;
   s.chunks.push_back(std::move(chunk));
-  s.current = s.chunks.size() - 1;
+  s.current = &s.chunks.back();
   // A frame that took or made its slot's n-th chunk will want n - 1 spares again.
   spare_target_ = std::max<uint32_t>(
       spare_target_, std::min<uint32_t>(kMaxSpareChunks, uint32_t(s.chunks.size() - 1)));
@@ -216,7 +228,7 @@ void UploadRing::ResetSlot(uint32_t slot) {
   ++resets_;
   Slot& s = slots_[slot];
   // The round that is over fitted in the slot's first chunk: it took, made and needed no more.
-  const bool quiet = s.current == 0 && s.oversized.empty();
+  const bool quiet = s.current == s.chunks.data() && s.oversized.empty();
   for (Chunk& c : s.oversized) {
     device_->NoteReleased(c.size);
     DestroyChunk(c);
@@ -242,7 +254,7 @@ void UploadRing::ResetSlot(uint32_t slot) {
     }
     s.chunks.pop_back();
   }
-  s.current = 0;
+  s.current = s.chunks.data();
 
   if (!spares_.empty() && resets_ % kPressureCheckResets == 0) {
     ReleaseSparesUnderPressure();

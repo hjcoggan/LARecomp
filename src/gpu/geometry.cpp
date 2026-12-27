@@ -129,24 +129,48 @@ bool FoldDwords(const StreamPlan& plan, const uint8_t* src, uint32_t count, uint
   for (const SwapRange& range : plan.swaps) {
     if (range.unit != 4) return false;
   }
-  auto fold = [&]<size_t Width>() {
+  auto fold = [&]<size_t Width>() __attribute__((always_inline)) {
     for (; count; count -= 4, src += Width, dst += 4 * Width) {
-      uint8x16_t vertex[Width / 16];
+      uint8x16_t vertex[std::max<size_t>(1, Width / 16)];
       for (size_t i = 0; i < Width / 16; ++i) {
         vertex[i] = vrev32q_u8(vld1q_u8(src + 16 * i));
+      }
+      // Handle the final 8 and/or 4 bytes without reading past the vertex.
+      // Explicit builtins keep fixed-size copies inline under fortified libc.
+      constexpr size_t tail = Width & ~size_t(15);
+      uint8x8_t pair;
+      uint32_t word;
+      if constexpr ((Width & 8) != 0) pair = vrev32_u8(vld1_u8(src + tail));
+      if constexpr ((Width & 4) != 0) {
+        __builtin_memcpy(&word, src + Width - 4, 4);
+        word = Bswap32(word);
       }
       for (size_t j = 0; j < 4; ++j) {
         for (size_t i = 0; i < Width / 16; ++i) {
           vst1q_u8(dst + j * Width + 16 * i, vertex[i]);
         }
+        if constexpr ((Width & 8) != 0) vst1_u8(dst + j * Width + tail, pair);
+        if constexpr ((Width & 4) != 0) __builtin_memcpy(dst + (j + 1) * Width - 4, &word, 4);
       }
     }
     return true;
   };
   switch (plan.stride) {
+    case 4: return fold.operator()<4>();
+    case 8: return fold.operator()<8>();
+    case 12: return fold.operator()<12>();
     case 16: return fold.operator()<16>();
+    case 20: return fold.operator()<20>();
+    case 24: return fold.operator()<24>();
+    case 28: return fold.operator()<28>();
     case 32: return fold.operator()<32>();
+    case 36: return fold.operator()<36>();
+    case 40: return fold.operator()<40>();
+    case 44: return fold.operator()<44>();
     case 48: return fold.operator()<48>();
+    case 52: return fold.operator()<52>();
+    case 56: return fold.operator()<56>();
+    case 60: return fold.operator()<60>();
     case 64: return fold.operator()<64>();
     default: return false;
   }
