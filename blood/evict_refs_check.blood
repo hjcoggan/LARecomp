@@ -1,0 +1,111 @@
+// Invariant checks for the O(1) Replacement::refs transition rules used by
+// TextureCache::SetReplacement, EvictSome, Trim, ReloadMods, Destroy, and
+// Shutdown in src/gpu/textures.{h,cpp}. Pure verification helpers; no FFI.
+
+priv fn brute_force_refs(entries: [i32], repl_id: i32) -> u32 {
+    let count: u32 = 0
+    for i in 0..entries.len() {
+        if entries[i] == repl_id {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn set_replacement(mut entries: [i32], mut refs: [u32], entry_idx: u64, next: i32) {
+    let prev = entries[entry_idx]
+    if prev == next {
+        return
+    }
+    if prev >= 0 {
+        let p = prev.to_u64()
+        assert refs[p] > 0
+        refs[p] -= 1
+    }
+    entries[entry_idx] = next
+    if next >= 0 {
+        refs[next.to_u64()] += 1
+    }
+}
+
+priv fn assert_refs_exact(entries: [i32], refs: [u32]) {
+    for r in 0..refs.len() {
+        assert refs[r] == brute_force_refs(entries, r.to_i32())
+    }
+}
+
+test "assign, reassign same, reassign different, clear" {
+    let entries: [i32; 4] = [-1; 4]
+    let refs: [u32; 3] = [0; 3]
+
+    // Assign
+    set_replacement(mut entries, mut refs, 0, 1)
+    assert refs[1] == 1
+    assert_refs_exact(entries, refs)
+
+    // Reassign same must not double-increment or decrement
+    set_replacement(mut entries, mut refs, 0, 1)
+    assert refs[1] == 1
+    assert_refs_exact(entries, refs)
+
+    // Reassign different decrements old and increments new
+    set_replacement(mut entries, mut refs, 0, 2)
+    assert refs[1] == 0
+    assert refs[2] == 1
+    assert_refs_exact(entries, refs)
+
+    // Clear decrements to zero; clearing again is a no-op
+    set_replacement(mut entries, mut refs, 0, -1)
+    set_replacement(mut entries, mut refs, 0, -1)
+    assert refs[2] == 0
+    assert_refs_exact(entries, refs)
+}
+
+test "shared replacement stays alive until final holder drops" {
+    let entries: [i32; 100] = [-1; 100]
+    let refs: [u32; 2] = [0; 2]
+
+    for i in 0..100u64 {
+        set_replacement(mut entries, mut refs, i, 0)
+        assert refs[0] == i.to_u32() + 1
+    }
+    assert_refs_exact(entries, refs)
+
+    // Reassigning every holder to the same replacement keeps refs == 100
+    for i in 0..100u64 {
+        set_replacement(mut entries, mut refs, i, 0)
+        assert refs[0] == 100
+    }
+
+    // Dropping 99 holders keeps refs > 0 (not evictable)
+    for i in 0..99u64 {
+        set_replacement(mut entries, mut refs, i, -1)
+        assert refs[0] == 99 - i.to_u32()
+        assert refs[0] > 0
+    }
+    assert_refs_exact(entries, refs)
+
+    // Dropping the 100th holder frees it (refs == 0)
+    set_replacement(mut entries, mut refs, 99, -1)
+    assert refs[0] == 0
+    assert_refs_exact(entries, refs)
+}
+
+test "reload and shutdown detach all entries before clearing replacements" {
+    let entries: [i32; 16] = [-1; 16]
+    let refs: [u32; 4] = [0; 4]
+
+    for i in 0..16u64 {
+        set_replacement(mut entries, mut refs, i, (i % 4).to_i32())
+    }
+    assert_refs_exact(entries, refs)
+
+    // Clear/destroy all entries
+    for i in 0..16u64 {
+        set_replacement(mut entries, mut refs, i, -1)
+    }
+    for r in 0..4u64 {
+        assert refs[r] == 0
+    }
+    assert_refs_exact(entries, refs)
+}
