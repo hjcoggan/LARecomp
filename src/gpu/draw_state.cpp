@@ -2,6 +2,8 @@
 
 #include "draw_state.h"
 
+#include <bit>
+
 namespace mcla::gpu {
 
 namespace {
@@ -37,10 +39,7 @@ uint32_t Reg(const DrawRecord& r) {
 
 template <uint32_t kReg>
 float RegFloat(const DrawRecord& r) {
-  const uint32_t bits = Reg<kReg>(r);
-  float f;
-  std::memcpy(&f, &bits, 4);
-  return f;
+  return std::bit_cast<float>(Reg<kReg>(r));
 }
 
 template <typename T, uint32_t kReg>

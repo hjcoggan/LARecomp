@@ -698,8 +698,10 @@ class Pipelines {
   Device* device_ = nullptr;
   const GuestLayout* layout_ = nullptr;
   ShaderStore* shaders_ = nullptr;
-  std::unordered_map<PipelineKey, std::unique_ptr<plume::RenderPipeline>, PipelineKeyHash>
-      pipelines_;
+  using PipelineMap = std::unordered_map<PipelineKey, std::unique_ptr<plume::RenderPipeline>, PipelineKeyHash>;
+  PipelineMap pipelines_;
+  // Map entries survive rehash. Only remember successful owning hits, until Shutdown.
+  const PipelineMap::value_type* last_pipeline_ = nullptr;
   KeyResult BuildKeyUncached(const XenosState& state, const PipelineInputs& inputs,
                              plume::RenderPrimitiveTopology topology, bool polygonal,
                              const plume::RenderFormat (&color_formats)[kColorTargetCount],

@@ -5,6 +5,7 @@
 #include "cpu_timing.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 #include "xxhash_inline.h"
@@ -105,22 +106,23 @@ const InputLayout* InputLayouts::Lookup(const ShaderStore::Entry& vs, const uint
                                         uint32_t decl_count, const uint8_t* stream_strides) {
   scratch_key_.vs = vs.key;
   scratch_key_.bytes.assign(decl, decl + size_t(decl_count) * guest::kDeclElementBytes);
-  // The strides of the streams the declaration names.
+  // Only the leading big-endian stream field matters for the key.
   uint32_t named = 0;
   for (uint32_t d = 0; d < decl_count; ++d) {
-    const nfx::DeclarationElement e = nfx::ReadDeclarationElement(decl, d);
-    if (e.stream == 0xFF) {
+    const uint8_t* record = decl + d * guest::kDeclElementBytes;
+    const uint32_t stream = (uint32_t(record[0]) << 8) | record[1];
+    if (stream == 0xFF) {
       break;
     }
-    if (e.stream < guest::kStreamCount) {
-      named |= 1u << e.stream;
+    if (stream < guest::kStreamCount) {
+      named |= 1u << stream;
     }
   }
-  for (uint32_t s = 0; s < guest::kStreamCount; ++s) {
-    if (named & (1u << s)) {
-      scratch_key_.bytes.push_back(uint8_t(s));
-      scratch_key_.bytes.push_back(stream_strides[s]);
-    }
+  // Append each named stream once, in ascending order.
+  for (; named; named &= named - 1) {
+    const uint32_t s = std::countr_zero(named);
+    scratch_key_.bytes.push_back(uint8_t(s));
+    scratch_key_.bytes.push_back(stream_strides[s]);
   }
   auto it = layouts_.find(scratch_key_);
   if (it != layouts_.end()) {

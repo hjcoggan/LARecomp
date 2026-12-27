@@ -377,6 +377,7 @@ Pipelines::~Pipelines() {
 void Pipelines::Initialize(Device& device, const GuestLayout& layout, ShaderStore& shaders) {
   build_key_memo_.Clear();
   pipeline_lookup_memo_.Clear();
+  last_pipeline_ = nullptr;
   device_ = &device;
   layout_ = &layout;
   shaders_ = &shaders;
@@ -585,6 +586,7 @@ void Pipelines::Shutdown() {
   FinishSession();
   build_key_memo_.Clear();
   pipeline_lookup_memo_.Clear();
+  last_pipeline_ = nullptr;
   pipelines_.clear();
   level_dependent_.clear();
   level_dependent_index_.clear();
@@ -2330,6 +2332,8 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
       ++draw_memo_profile_.get.hits;
       return *found;
     }
+  } else if (last_pipeline_ && last_pipeline_->first == key) {
+    return last_pipeline_->second.get();
   }
   const auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
@@ -2343,6 +2347,8 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
     if (draw_memo_enabled_ && got) {
       // Only the owning map has precedence for the entire pipeline lifetime.
       pipeline_lookup_memo_.Put(key, got);
+    } else if (got) {
+      last_pipeline_ = &*it;
     }
     return got;
   }
