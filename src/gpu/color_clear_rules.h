@@ -24,6 +24,11 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu::color_clear {
 
@@ -31,10 +36,20 @@ namespace mcla::gpu::color_clear {
 inline constexpr float kMax7e3 = 31.875f;
 
 // Whether the format is the 7e3 colour target, folded or not (xenos ColorRenderTargetFormat 3 and 12).
-inline constexpr bool Is7e3(uint32_t color_format) { return color_format == 3 || color_format == 12; }
+inline constexpr bool Is7e3(uint32_t color_format) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_color_clear_is_7e3(color_format);
+  }
+#endif
+  return color_format == 3 || color_format == 12;
+}
 
 // One component of the clear colour as the target stores it: `component` 0 to 2 are red, green and blue, 3 is alpha.
 inline float EncodeComponent(uint32_t color_format, int32_t exp_bias, float value, uint32_t component) {
+#ifdef LARECOMP_BLOOD
+  return la_color_clear_encode_component(color_format, exp_bias, value, component);
+#else
   float scale = std::ldexp(1.0f, exp_bias);
   if (color_format == 4 || color_format == 5) {
     scale *= 1.0f / 32.0f;  // k_16_16, k_16_16_16_16: SNORM +-1 on the host = +-32
@@ -53,6 +68,7 @@ inline float EncodeComponent(uint32_t color_format, int32_t exp_bias, float valu
     }
   }
   return out;
+#endif
 }
 
 }  // namespace mcla::gpu::color_clear

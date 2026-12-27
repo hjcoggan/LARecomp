@@ -690,6 +690,9 @@ class Scene {
   uint64_t draws_since_flush_ = 0;
   // What the open list has bound (ResetListState forgets it).
   struct ListState {
+    void BindVertexBuffers(plume::RenderCommandList* list, const DrawGeometry& g,
+                           const plume::RenderInputSlot* slots);
+
     bool layout_bound = false;
     plume::RenderFramebuffer* framebuffer = nullptr;
     const plume::RenderPipeline* pipeline = nullptr;

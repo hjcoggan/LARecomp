@@ -1,0 +1,63 @@
+/// Host render-target clear values, matching color_clear_rules.h.
+namespace color_clear
+
+@export("la_color_clear_is_7e3")
+pub fn la_color_clear_is_7e3(color_format: u32) -> bool {
+    color_format == 3 || color_format == 12
+}
+
+/// ldexp(1.0f, bias). Subnormal powers have one significand bit set.
+priv fn scale_for(bias: i32) -> f32 {
+    if bias < -149 { return 0.0 }
+    if bias < -126 { return f32.from_bits(1 << (bias + 149).to_u32()) }
+    if bias > 127 { return f32.from_bits(0x7f800000) }
+    f32.from_bits((bias + 127).to_u32() << 23)
+}
+
+@export("la_color_clear_encode_component")
+pub fn la_color_clear_encode_component(color_format: u32, exp_bias: i32, value: f32, component: u32) -> f32 {
+    let scale = scale_for(exp_bias)
+    if color_format == 4 || color_format == 5 { scale *= 0.03125 }
+    let out = value * scale
+    if color_format == 1 {
+        if out < 0.0 { return 0.0 }
+        if out > 1.0 { return 1.0 }
+    } else if la_color_clear_is_7e3(color_format) {
+        if !(out > 0.0) { return 0.0 }
+        if component < 3 && out > 31.875 { return 31.875 }
+        if out > f32.from_bits(0x7f7fffff) { return f32.from_bits(0x7f7fffff) }
+    }
+    out
+}
+
+test "7e3 RGB saturates and alpha stays finite" {
+    let inf = f32.from_bits(0x7f800000)
+    assert la_color_clear_is_7e3(3) && la_color_clear_is_7e3(12)
+    assert !la_color_clear_is_7e3(2)
+    assert la_color_clear_encode_component(3, 0, f32.NAN, 0) == 0.0
+    assert la_color_clear_encode_component(12, 0, f32.NAN, 3) == 0.0
+    assert la_color_clear_encode_component(3, 0, -0.0, 1).to_bits() == 0
+    assert la_color_clear_encode_component(12, 0, -inf, 2) == 0.0
+    assert la_color_clear_encode_component(3, 0, inf, 2) == 31.875
+    assert la_color_clear_encode_component(12, 0, inf, 3) == f32.from_bits(0x7f7fffff)
+    assert la_color_clear_encode_component(3, 1, 32.0, 3) == 64.0
+}
+
+test "gamma, SNORM and unmodified targets" {
+    assert la_color_clear_encode_component(1, 1, 0.75, 0) == 1.0
+    assert la_color_clear_encode_component(1, 0, -1.0, 3) == 0.0
+    assert la_color_clear_encode_component(1, 0, f32.from_bits(0x80000000), 0).to_bits() == 0x80000000
+    assert la_color_clear_encode_component(4, 1, -16.0, 0) == -1.0
+    assert la_color_clear_encode_component(5, -1, 32.0, 3) == 0.5
+    assert la_color_clear_encode_component(0, 2, -3.0, 1) == -12.0
+}
+
+test "scale at binary32 boundaries" {
+    assert scale_for(-150) == 0.0
+    assert scale_for(-149).to_bits() == 1
+    assert scale_for(-127).to_bits() == 0x400000
+    assert scale_for(-126).to_bits() == 0x800000
+    assert scale_for(127).to_bits() == 0x7f000000
+    assert scale_for(128).to_bits() == 0x7f800000
+    assert la_color_clear_encode_component(4, -149, 32.0, 0) == 0.0
+}

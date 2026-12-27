@@ -299,6 +299,7 @@ bool GeometryCache::Initialize(Device& device, FrameRing& frames, UploadRing& up
 
 void GeometryCache::Shutdown() {
   regions_.clear();
+  recent_regions_ = {};
   index_.Clear();
   promotions_.clear();
   generated_ = {};
@@ -354,8 +355,15 @@ void GeometryCache::DrainInvalidations() {
 
 GeometryCache::Region* GeometryCache::FindOrCreateRegion(uint32_t start, uint32_t length,
                                                          uint32_t* id, Result* failure) {
+  const uint64_t key = (uint64_t(start) << 32) | length;
+  RecentRegion& recent = Recent(key);
+  if (recent.key == key && recent.id != RegionIndex::kNone) {
+    *id = recent.id;
+    return &regions_[recent.id];
+  }
   RegionIndex::Id found = index_.Find(start, length);
   if (found != RegionIndex::kNone) {
+    recent = {key, found};
     *id = found;
     return &regions_[found];
   }
@@ -374,6 +382,7 @@ GeometryCache::Region* GeometryCache::FindOrCreateRegion(uint32_t start, uint32_
   r.watchable = memory_->IsWatchable(start, length);
   r.mode = r.watchable ? Mode::kWatched : Mode::kHashed;
   ++stats_.new_regions;
+  recent = {key, found};
   *id = found;
   return &r;
 }
@@ -402,10 +411,20 @@ void GeometryCache::Convert(const Interpretation& how, const uint8_t* src, uint3
                             uint8_t* dst, View& view) {
   // Built in cached memory, read there, written to the ring once (geometry.h).
   view.host_bytes = length;
-  scratch_convert_.resize(length);
+  // Keep the high-water size to avoid zero-filling on alternating lengths.
+  const uint32_t previous = previous_convert_length_;
+  previous_convert_length_ = length;
+  if (scratch_convert_.size() < length) scratch_convert_.resize(length);
   uint8_t* tmp = scratch_convert_.data();
   if (how.index) {
     const uint32_t whole = how.index32 ? (length & ~3u) : (length & ~1u);
+    // A dword swap skips an odd final 16-bit index. Preserve resize() semantics
+    // there: retain old bytes in the previous prefix, zero newly exposed bytes.
+    if ((whole & 2u) && (how.endian == kEndian8in32 || how.endian == kEndian16in32) &&
+        previous < whole) {
+      const uint32_t first = std::max(previous, whole - 2);
+      std::memset(tmp + first, 0, whole - first);
+    }
     ApplyEndian(tmp, src, whole, how.endian);
     std::memcpy(tmp + whole, src + whole, length - whole);
     uint32_t max_index = 0;
@@ -1053,7 +1072,7 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
           if (!src) {
             return Result::kUnreadable;
           }
-          scratch_fold_.resize(source_bytes);
+          if (scratch_fold_.size() < source_bytes) scratch_fold_.resize(source_bytes);
           SwapVertices(plan, src, source_bytes, scratch_fold_.data());
           have_sources = true;
         }
@@ -1300,6 +1319,9 @@ void GeometryCache::EvictSome() {
         (v.index ? index_heap_ : vertex_heap_).Free(v.device);
       }
     }
+    const auto& range = index_.region(id);
+    RecentRegion& recent = Recent((uint64_t(range.start) << 32) | range.length);
+    if (recent.id == id) recent = {};
     index_.Remove(id);
     r = Region{};
     ++stats_.evicted;

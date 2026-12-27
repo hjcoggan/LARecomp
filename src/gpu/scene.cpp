@@ -251,23 +251,6 @@ bool SameIndexBuffer(const plume::RenderIndexBufferView& a, const plume::RenderI
   return SameBuffer(a.buffer, b.buffer) && a.size == b.size && a.format == b.format;
 }
 
-bool SameVertexBuffers(uint32_t bound_count, const plume::RenderVertexBufferView* bound_views,
-                       const plume::RenderInputSlot* bound_slots, const DrawGeometry& g,
-                       const plume::RenderInputSlot* slots) {
-  if (bound_count != g.slot_count) {
-    return false;
-  }
-  for (uint32_t i = 0; i < g.slot_count; ++i) {
-    if (!SameBuffer(bound_views[i].buffer, g.vertex_views[i].buffer) ||
-        bound_views[i].size != g.vertex_views[i].size || bound_slots[i].index != slots[i].index ||
-        bound_slots[i].stride != slots[i].stride ||
-        bound_slots[i].classification != slots[i].classification) {
-      return false;
-    }
-  }
-  return true;
-}
-
 const char* ConversionName(uint32_t conversion) {
   static const char* const kNames[] = {"none",       "quad list", "quad strip", "fan/polygon",
                                        "rect list",  "line loop", "unsupported"};
@@ -801,6 +784,36 @@ void Scene::ReportProfile(const char* why, double frames, const ThreadLoad::Samp
   stage_cycles_.fill(0);
   memo_hits_.fill(0);
   memo_tries_.fill(0);
+}
+
+void Scene::ListState::BindVertexBuffers(plume::RenderCommandList* list, const DrawGeometry& g,
+                                         const plume::RenderInputSlot* slots) {
+  const auto unchanged = [&](uint32_t i) {
+    return SameBuffer(vertex_views[i].buffer, g.vertex_views[i].buffer) &&
+           vertex_views[i].size == g.vertex_views[i].size && vertex_slots[i].index == slots[i].index &&
+           vertex_slots[i].stride == slots[i].stride && vertex_slots[i].classification == slots[i].classification;
+  };
+  const uint32_t previous = vertex_slot_count;
+  vertex_slot_count = g.slot_count;
+  uint32_t first = 0;
+  while (first < std::min(previous, g.slot_count) && unchanged(first)) {
+    ++first;
+  }
+  if (first == g.slot_count) {
+    return;
+  }
+  // Newly exposed slots always need binding, even if stale cache entries match.
+  uint32_t end = g.slot_count;
+  if (previous >= end) {
+    while (end > first + 1 && unchanged(end - 1)) {
+      --end;
+    }
+  }
+  list->setVertexBuffers(first, g.vertex_views.data() + first, end - first, slots + first);
+  for (uint32_t i = first; i < end; ++i) {
+    vertex_views[i] = g.vertex_views[i];
+    vertex_slots[i] = slots[i];
+  }
 }
 
 void Scene::ResetListState() {
@@ -3064,7 +3077,6 @@ void Scene::FillTextureTables(const DrawView& view, uint32_t fetch_mask, uint32_
     const bool surface_pixel_fetch = (surface_fetch_mask & (1u << slot)) != 0;
     uint32_t dwords[6];
     const void* key = raw_fetch_keys ? view.FetchBytes(slot) : static_cast<const void*>(dwords);
-    //
     if (!raw_fetch_keys) {
       view.FetchGroup(slot, dwords);
     }
@@ -3094,6 +3106,7 @@ void Scene::FillTextureTables(const DrawView& view, uint32_t fetch_mask, uint32_
         FetchMemo& candidate = set[way];
         if (holds(candidate)) {
           hit = &candidate;
+          last_fetch_[slot] = hit;
           break;
         }
         if (candidate.used < victim->used) {
@@ -3102,15 +3115,16 @@ void Scene::FillTextureTables(const DrawView& view, uint32_t fetch_mask, uint32_
       }
     }
     if (hit) {
-      if (watch::Active() && hit->is_texture) {
-        view.FetchGroup(slot, dwords);
+      if (hit->is_texture && watch::Active()) {
+        if (raw_fetch_keys && !victim) {
+          view.FetchGroup(slot, dwords);
+        }
         const TextureFetch fetch = ReadTextureFetch(dwords);
         if (watch::TouchesKey(fetch.key)) {
           watch::Log(std::format("fetch s{} ps {:016x} {} -> memoized texture slot {}", slot,
                                  watch::CurrentPs(), fetch.key.Describe(), hit->texture));
         }
       }
-      last_fetch_[slot] = hit;
       hit->used = ++fetch_memo_clock_;
       ++window_.fetch_memo_hits;
       if (hit->is_texture) {
@@ -4248,16 +4262,8 @@ Scene::Skip Scene::Record(PreparedDraw& d, const DrawRecord& r, plume::RenderCom
   }
   Lap(Stage::kBindState);
   const DrawGeometry& g = d.geometry;
-  if (g.slot_count &&
-      !SameVertexBuffers(bound_.vertex_slot_count, bound_.vertex_views.data(),
-                         bound_.vertex_slots.data(), g, d.input_layout->slots.data())) {
-    list->setVertexBuffers(0, g.vertex_views.data(), g.slot_count,
-                           d.input_layout->slots.data());
-    bound_.vertex_slot_count = g.slot_count;
-    for (uint32_t i = 0; i < g.slot_count; ++i) {
-      bound_.vertex_views[i] = g.vertex_views[i];
-      bound_.vertex_slots[i] = d.input_layout->slots[i];
-    }
+  if (g.slot_count) {
+    bound_.BindVertexBuffers(list, g, d.input_layout->slots.data());
   }
   if (coverage_check != EdramTargets::kNoCheck) {
     // Every host sample of the scissor the host draws in.
@@ -4497,13 +4503,8 @@ Scene::Skip Scene::RecordMirrorDraw(PreparedDraw& d, const DrawRecord& r, plume:
   }
   Lap(Stage::kBindState);
   const DrawGeometry& g = d.geometry;
-  if (g.slot_count && !SameVertexBuffers(bound_.vertex_slot_count, bound_.vertex_views.data(), bound_.vertex_slots.data(), g, d.input_layout->slots.data())) {
-    list->setVertexBuffers(0, g.vertex_views.data(), g.slot_count, d.input_layout->slots.data());
-    bound_.vertex_slot_count = g.slot_count;
-    for (uint32_t i = 0; i < g.slot_count; ++i) {
-      bound_.vertex_views[i] = g.vertex_views[i];
-      bound_.vertex_slots[i] = d.input_layout->slots[i];
-    }
+  if (g.slot_count) {
+    bound_.BindVertexBuffers(list, g, d.input_layout->slots.data());
   }
   // No coverage check, no occlusion query: the draw touches no EDRAM target, and the sun's glare asks about the main view.
   if (g.indexed) {

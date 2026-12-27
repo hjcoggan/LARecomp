@@ -1,0 +1,56 @@
+/// Composed presentation policy and render pacing.
+namespace render_wait
+
+@export("la_render_wait_may_use_composed_copy")
+pub fn la_render_wait_may_use_composed_copy(windows: bool, vulkan: bool, vendor_id: u32) -> bool {
+    windows && vulkan && vendor_id == 0x10de
+}
+
+@export("la_render_wait_composed_present_ceiling")
+pub fn la_render_wait_composed_present_ceiling(exclusive: bool, enabled: bool, refresh_hz: u32) -> u32 {
+    if exclusive || !enabled { return 0 }
+    if refresh_hz <= 1 { 60 } else if refresh_hz > 120 { 120 } else { refresh_hz }
+}
+
+@export("la_render_wait_limit_render_rate")
+pub fn la_render_wait_limit_render_rate(limit: i32, present_ceiling: u32, presents_per_frame: u32) -> i32 {
+    if present_ceiling == 0 { return limit }
+    let count = if presents_per_frame == 0 { 1 } else { presents_per_frame }
+    let rate = present_ceiling / count
+    let cap = if rate == 0 { 1 } else { rate.to_i32() }
+    if limit > 0 && limit < cap { limit } else { cap }
+}
+
+@export("la_render_wait_composed_present_due")
+pub fn la_render_wait_composed_present_due(last_present: i64, frequency: i64, ceiling: u32) -> i64 {
+    if last_present == 0 || ceiling == 0 { return 0 }
+    let divisor = ceiling.to_i64()
+    last_present + (frequency + divisor - 1) / divisor
+}
+
+test "windowed NVIDIA Vulkan copy path and refresh bounds" {
+    assert la_render_wait_may_use_composed_copy(true, true, 0x10de)
+    assert !la_render_wait_may_use_composed_copy(false, true, 0x10de)
+    assert !la_render_wait_may_use_composed_copy(true, false, 0x10de)
+    assert !la_render_wait_may_use_composed_copy(true, true, 0x1002)
+    assert la_render_wait_composed_present_ceiling(true, true, 60) == 0
+    assert la_render_wait_composed_present_ceiling(false, false, 60) == 0
+    assert la_render_wait_composed_present_ceiling(false, true, 0) == 60
+    assert la_render_wait_composed_present_ceiling(false, true, 1) == 60
+    assert la_render_wait_composed_present_ceiling(false, true, 60) == 60
+    assert la_render_wait_composed_present_ceiling(false, true, 120) == 120
+    assert la_render_wait_composed_present_ceiling(false, true, 240) == 120
+    assert la_render_wait_composed_present_ceiling(false, true, 360) == 120
+}
+
+test "render caps and rounded present intervals" {
+    assert la_render_wait_limit_render_rate(-1, 0, 0) == -1
+    assert la_render_wait_limit_render_rate(0, 120, 0) == 120
+    assert la_render_wait_limit_render_rate(30, 120, 1) == 30
+    assert la_render_wait_limit_render_rate(-1, 121, 2) == 60
+    assert la_render_wait_limit_render_rate(60, 1, 4) == 1
+    assert la_render_wait_composed_present_due(0, 1000, 60) == 0
+    assert la_render_wait_composed_present_due(10, 1000, 0) == 0
+    assert la_render_wait_composed_present_due(10, 1000, 60) == 27
+    assert la_render_wait_composed_present_due(10, 1200, 60) == 30
+}

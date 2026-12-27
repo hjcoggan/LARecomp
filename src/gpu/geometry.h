@@ -274,6 +274,16 @@ class GeometryCache {
   bool zero_buffer_ready_ = false;
   UploadSpan zero_ring_;
 
+  // Exact range -> id only. UseView still checks interpretation and version.
+  // IDs survive vector growth and are forgotten before reuse.
+  struct RecentRegion {
+    uint64_t key = 0;
+    RegionIndex::Id id = RegionIndex::kNone;
+  };
+  RecentRegion& Recent(uint64_t key) {
+    return recent_regions_[(key * 0x9E3779B97F4A7C15ull) >> 58];
+  }
+  std::array<RecentRegion, 64> recent_regions_{};
   RegionIndex index_;
   std::vector<Region> regions_;
   std::array<Generated, kPrimitiveConversionCount> generated_{};
@@ -284,6 +294,7 @@ class GeometryCache {
   std::vector<uint8_t> scratch_bytes_;
   std::vector<uint8_t> scratch_fold_;
   std::vector<uint8_t> scratch_convert_;  // a view's bytes before they go to the ring
+  uint32_t previous_convert_length_ = 0;
   std::vector<uint8_t> scratch_rects_;
 
   uint64_t region_serial_ = 0;  // Region::serial of the last region made
