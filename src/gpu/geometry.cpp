@@ -83,6 +83,31 @@ void ApplyEndian(uint8_t* dst, const uint8_t* src, uint32_t length, uint32_t end
   }
 }
 
+// Keep reads in cached scratch memory. Constant sizes let the compiler load
+// one vertex into registers and store it four times to the upload ring.
+void ExpandQuads(uint8_t* dst, const uint8_t* src, uint32_t count, uint32_t stride) {
+  auto expand = [&](size_t width) {
+    for (; count >= 4; count -= 4) {
+      std::memcpy(dst, src, width);
+      std::memcpy(dst + width, src, width);
+      std::memcpy(dst + 2 * width, src, width);
+      std::memcpy(dst + 3 * width, src, width);
+      dst += 4 * width;
+      src += width;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      std::memcpy(dst + i * width, src, width);
+    }
+  };
+  switch (stride) {
+    case 16: return expand(16);
+    case 32: return expand(32);
+    case 48: return expand(48);
+    case 64: return expand(64);
+    default: return expand(stride);
+  }
+}
+
 // A stream under its swap plan (input_layout.h): every element by the width of
 // its components, bytes outside elements in 32-bit units; a tail shorter than
 // a vertex in 32-bit units.
@@ -1034,16 +1059,16 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
           SwapVertices(plan, src, source_bytes, scratch_fold_.data());
           have_sources = true;
         }
-        for (uint32_t v = 0; v < r.count; ++v) {
-          const uint32_t source = (r.start + v) / 4;
-          uint8_t* dst = span.cpu + size_t(v) * stride;
-          if (have_sources && source < available) {
-            std::memcpy(dst, scratch_fold_.data() + size_t(source - first_source) * stride,
-                        stride);
-          } else {
-            std::memset(dst, 0, stride);
-            ++stats_.fold_out_of_range;
-          }
+        // start is quad-aligned. Only the final quad can be partial.
+        const uint32_t valid = have_sources
+            ? uint32_t(std::min<uint64_t>(r.count, uint64_t(available - first_source) * 4))
+            : 0;
+        if (valid) {
+          ExpandQuads(span.cpu, scratch_fold_.data(), valid, stride);
+        }
+        if (valid < r.count) {
+          std::memset(span.cpu + size_t(valid) * stride, 0, size_t(r.count - valid) * stride);
+          stats_.fold_out_of_range += r.count - valid;
         }
         if (timed) stats_.fold_cycles += cycles::Now() - fold_start;
         ++stats_.folds;

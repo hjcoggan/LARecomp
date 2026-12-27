@@ -1386,14 +1386,18 @@ bool ResolveMemory::Encode(plume::RenderCommandList* list, const Copy& copy, Fus
       // inherited one marks them again, MarkInherited).
       flags = uint8_t((flags | kValid) & ~kInherited);
     }
-    flags |= kNewer;
-    BitsetSet(newer_l1_.data(), newer_l2_.data(), page);
+    // CPU invalidation and writeback clear kNewer and its bit together.
+    // Rewriting a newer page only needs to refresh its writer metadata.
+    if (!(flags & kNewer)) {
+      flags |= kNewer;
+      BitsetSet(newer_l1_.data(), newer_l2_.data(), page);
+      newer_low_page_ = std::min(newer_low_page_, page);
+      newer_high_page_ = std::max(newer_high_page_, page);
+    }
     page_sequence_[page] = ++sequence_;
     page_writer_[page] = uint8_t(key.format);
     page_writer_key_[page] = writer;
     page_writer_frame_[page] = uint32_t(frame_);
-    newer_low_page_ = std::min(newer_low_page_, page);
-    newer_high_page_ = std::max(newer_high_page_, page);
     pages_.push_back(page);
   }
   mark_timed.Stop();
