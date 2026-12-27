@@ -1,0 +1,492 @@
+/// Pure rule subset of src/mc_engine/hooks/frame_pacing_rules.h.
+///
+/// The C++ `Plan` struct is decomposed into scalar inputs plus `mut` scalar
+/// out-params and caller-owned slices: `planned_targets`/`planned_starts`
+/// (64 entries, mirroring `Plan::planned`) and `samples` (128 entries).
+/// Booleans are packed into `u32` flags to avoid `bool_param_flag` advisories.
+/// `Update` itself is skipped: it is a template taking `feed_reports` and
+/// `read_period` callbacks. `la_fpacing_update_from_period` ports its pure
+/// body with the period and pre-measured ages supplied by the caller.
+/// All `std::clamp`/`std::min`/`std::max` helpers preserve the first
+/// operand on unordered (NaN) comparisons, matching libstdc++.
+namespace frame_pacing_rules
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if b < a { b } else { a }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a < b { b } else { a }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+// Step-average update shared by Advance and AdvanceRefresh.
+priv fn step_update(step: f64, new_step: i64, ticks_per_ms: f64) -> f64 {
+    if new_step.to_f64() < 250.0 * ticks_per_ms {
+        if step > 0.0 { step + 0.05 * (new_step.to_f64() - step) } else { new_step.to_f64() }
+    } else {
+        step
+    }
+}
+
+priv fn record_planned(mut planned_targets: [i64], mut planned_starts: [i64],
+                       planned_next: u32, target: i64, now: i64) -> u32 {
+    if planned_next.to_u64() < planned_targets.len() && planned_next.to_u64() < planned_starts.len() {
+        planned_targets[planned_next.to_u64()] = target
+        planned_starts[planned_next.to_u64()] = now
+    }
+    (planned_next + 1) % 64
+}
+
+priv fn boundary(phase: i64, refresh: i64, t: i64) -> i64 {
+    let delta = t - phase
+    if delta > 0 { phase + ((delta + refresh - 1) / refresh) * refresh }
+    else { phase + (delta / refresh) * refresh }
+}
+
+priv fn advance_state(active: u32, now: i64, period: i64, ticks_per_ms: f64,
+                      latency: f64, target: i64, step: f64, planned_next: u32,
+                      mut planned_targets: [i64], mut planned_starts: [i64],
+                      mut out_active: u32, mut out_target: i64, mut out_step: f64,
+                      mut out_planned_next: u32) -> i64 {
+    let new_target = now + latency.to_i64()
+    let new_step = step
+    let step_out: i64 = 0
+    if active != 0 {
+        new_target = max_i64(new_target, target + period)
+        step_out = new_target - target
+        new_step = step_update(step, step_out, ticks_per_ms)
+    }
+    out_target = new_target
+    out_active = 1
+    out_step = new_step
+    out_planned_next = record_planned(mut planned_targets, mut planned_starts, planned_next, new_target, now)
+    step_out
+}
+
+priv fn advance_refresh_state(active: u32, refresh_period: i64, refresh_mode: i64,
+                             ideal_target: i64, refresh_phase_known: u32,
+                             target: i64, latency: f64, step: f64, planned_next: u32,
+                             now: i64, period: i64, ticks_per_ms: f64,
+                             refresh: i64, phase: i64, mode: i64,
+                             mut planned_targets: [i64], mut planned_starts: [i64],
+                             mut out_active: u32, mut out_refresh_period: i64,
+                             mut out_refresh_mode: i64, mut out_ideal_target: i64,
+                             mut out_refresh_phase_known: u32, mut out_skipped_refresh: u32,
+                             mut out_target: i64, mut out_step: f64,
+                             mut out_planned_next: u32) -> i64 {
+    out_skipped_refresh = 0
+    let phase_known = phase > 0
+    let mode_key = if mode != 0 { mode } else { refresh }
+    let new_active = active
+    let new_refresh_mode = refresh_mode
+    if new_refresh_mode != mode_key || (refresh > 0 && phase_known != (refresh_phase_known != 0)) {
+        new_active = 0
+        new_refresh_mode = mode_key
+    }
+    out_refresh_period = refresh
+    out_refresh_phase_known = if phase_known { 1 } else { 0 }
+    out_refresh_mode = new_refresh_mode
+    if refresh <= 0 || !phase_known {
+        return advance_state(new_active, now, max_i64(period, refresh), ticks_per_ms,
+                             latency, target, step, planned_next,
+                             mut planned_targets, mut planned_starts,
+                             mut out_active, mut out_target, mut out_step, mut out_planned_next)
+    }
+    let earliest = now + latency.to_i64()
+    if new_active == 0 {
+        out_ideal_target = earliest
+        out_target = boundary(phase, refresh, earliest)
+        out_active = 1
+        out_planned_next = record_planned(mut planned_targets, mut planned_starts, planned_next, out_target, now)
+        return 0
+    }
+    let ideal = ideal_target + max_i64(period, refresh)
+    let scheduled = max_i64(boundary(phase, refresh, ideal), boundary(phase, refresh, target + refresh / 2))
+    out_ideal_target = max_i64(ideal, earliest)
+    let next = if earliest > scheduled { boundary(phase, refresh, earliest) } else { scheduled }
+    let step_out = next - target
+    out_target = next
+    out_step = step_update(step, step_out, ticks_per_ms)
+    out_skipped_refresh = if next > scheduled && out_step <= 1.25 * refresh.to_f64() &&
+        latency + refresh.to_f64() / 2.0 >= 45.0 * ticks_per_ms { 1 } else { 0 }
+    out_planned_next = record_planned(mut planned_targets, mut planned_starts, planned_next, next, now)
+    step_out
+}
+
+/// Flags: bit 0 = enabled, 1 = real_delta, 2 = fixed_step, 3 = schedules,
+/// 4 = xell_slept.
+@export("la_fpacing_wanted")
+pub fn la_fpacing_wanted(flags: u32) -> bool {
+    (flags & 1) != 0 && (flags & 2) != 0 && (flags & 4) == 0 && (flags & 8) != 0 && (flags & 16) == 0
+}
+
+@export("la_fpacing_latency_start_ms")
+pub fn la_fpacing_latency_start_ms() -> f64 { 20.0 }
+
+@export("la_fpacing_latency_min_ms")
+pub fn la_fpacing_latency_min_ms() -> f64 { 4.0 }
+
+@export("la_fpacing_latency_max_ms")
+pub fn la_fpacing_latency_max_ms() -> f64 { 45.0 }
+
+@export("la_fpacing_need_margin_ms")
+pub fn la_fpacing_need_margin_ms() -> f64 { 0.5 }
+
+@export("la_fpacing_coupling_margin_ms")
+pub fn la_fpacing_coupling_margin_ms() -> f64 { 1.5 }
+
+@export("la_fpacing_rise_ms_per_frame")
+pub fn la_fpacing_rise_ms_per_frame() -> f64 { 1.0 }
+
+@export("la_fpacing_fall_ms_per_frame")
+pub fn la_fpacing_fall_ms_per_frame() -> f64 { 0.1 }
+
+@export("la_fpacing_step_average")
+pub fn la_fpacing_step_average() -> f64 { 0.05 }
+
+@export("la_fpacing_latency_samples")
+pub fn la_fpacing_latency_samples() -> u32 { 128 }
+
+@export("la_fpacing_latency_samples_to_decide")
+pub fn la_fpacing_latency_samples_to_decide() -> u32 { 16 }
+
+@export("la_fpacing_gpu_late_decay")
+pub fn la_fpacing_gpu_late_decay() -> f64 { 0.995 }
+
+/// Slices must hold the 64 `planned` entries; returns 0 when absent.
+@export("la_fpacing_start_of")
+pub fn la_fpacing_start_of(planned_targets: [i64], planned_starts: [i64], target: i64) -> i64 {
+    let n = if planned_targets.len() < planned_starts.len() { planned_targets.len() } else { planned_starts.len() }
+    let i: u64 = 0
+    while i < n {
+        if planned_targets[i] == target { return planned_starts[i] }
+        i += 1
+    }
+    0
+}
+
+/// Returns false without mutation when the age is out of range or the
+/// samples slice is too short for `sample_next`.
+@export("la_fpacing_note_ready")
+pub fn la_fpacing_note_ready(mut samples: [f32], mut sample_next: u32, mut sample_count: u32, age_ms: f64) -> bool {
+    if age_ms <= 0.0 || age_ms > 250.0 { return false }
+    if sample_next.to_u64() >= samples.len() { return false }
+    samples[sample_next.to_u64()] = age_ms.to_f32()
+    sample_next = (sample_next + 1) % 128
+    if sample_count < 128 { sample_count += 1 }
+    true
+}
+
+@export("la_fpacing_note_screen")
+pub fn la_fpacing_note_screen(mut gpu_late_ms: f64, late_ms: f64) -> bool {
+    if late_ms <= 0.5 || late_ms >= 20.0 { return false }
+    if late_ms > gpu_late_ms { gpu_late_ms = late_ms }
+    true
+}
+
+/// Sorted percentiles over the first `count` samples. `count` is clamped
+/// to the slice length and 128; count 0 yields 0.0/0.0 (the C++ header
+/// reads uninitialized storage there, so this is a guard, not a port).
+@export("la_fpacing_measure")
+pub fn la_fpacing_measure(samples: [f32], count: u32, mut out_p50: f64, mut out_p98: f64) {
+    let n = count
+    if n > samples.len().to_u32() { n = samples.len().to_u32() }
+    if n > 128 { n = 128 }
+    if n == 0 { out_p50 = 0.0; out_p98 = 0.0; return }
+    let sorted: [f32; 128] = [0.0; 128]
+    let i: u64 = 0
+    while i < n.to_u64() {
+        sorted[i] = samples[i]
+        i += 1
+    }
+    let a: u64 = 0
+    while a < n.to_u64() {
+        let best = a
+        let j: u64 = a + 1
+        while j < n.to_u64() {
+            if sorted[j] < sorted[best] { best = j }
+            j += 1
+        }
+        if best != a {
+            let tmp = sorted[a]
+            sorted[a] = sorted[best]
+            sorted[best] = tmp
+        }
+        a += 1
+    }
+    out_p50 = sorted[(n / 2).to_u64()].to_f64()
+    out_p98 = sorted[((n * 98) / 100).to_u64()].to_f64()
+}
+
+@export("la_fpacing_choose_latency")
+pub fn la_fpacing_choose_latency(latency: f64, step: f64, gpu_late_ms: f64,
+                                 p50: f64, p98: f64, ticks_per_ms: f64,
+                                 mut out_latency: f64, mut out_need_ms: f64,
+                                 mut out_bound_ms: f64) {
+    let need = p98 + 0.5 + gpu_late_ms
+    let bound = 45.0
+    if step > 0.0 { bound = min_f64(bound, p50 + step / ticks_per_ms - 1.5) }
+    let wanted = clamp_f64(min_f64(need, bound), 4.0, 45.0) * ticks_per_ms
+    out_latency = latency + clamp_f64(wanted - latency, -0.1 * ticks_per_ms, 1.0 * ticks_per_ms)
+    out_need_ms = need
+    out_bound_ms = bound
+}
+
+@export("la_fpacing_advance")
+pub fn la_fpacing_advance(active: u32, now: i64, period: i64, ticks_per_ms: f64,
+                          latency: f64, target: i64, step: f64, planned_next: u32,
+                          mut planned_targets: [i64], mut planned_starts: [i64],
+                          mut out_active: u32, mut out_target: i64, mut out_step: f64,
+                          mut out_planned_next: u32) -> i64 {
+    advance_state(active, now, period, ticks_per_ms, latency, target, step, planned_next,
+                  mut planned_targets, mut planned_starts,
+                  mut out_active, mut out_target, mut out_step, mut out_planned_next)
+}
+
+@export("la_fpacing_advance_refresh")
+pub fn la_fpacing_advance_refresh(active: u32, refresh_period: i64, refresh_mode: i64,
+                                 ideal_target: i64, refresh_phase_known: u32,
+                                 target: i64, latency: f64, step: f64, planned_next: u32,
+                                 now: i64, period: i64, ticks_per_ms: f64,
+                                 refresh: i64, phase: i64, mode: i64,
+                                 mut planned_targets: [i64], mut planned_starts: [i64],
+                                 mut out_active: u32, mut out_refresh_period: i64,
+                                 mut out_refresh_mode: i64, mut out_ideal_target: i64,
+                                 mut out_refresh_phase_known: u32, mut out_skipped_refresh: u32,
+                                 mut out_target: i64, mut out_step: f64,
+                                 mut out_planned_next: u32) -> i64 {
+    advance_refresh_state(active, refresh_period, refresh_mode, ideal_target,
+                          refresh_phase_known, target, latency, step, planned_next,
+                          now, period, ticks_per_ms, refresh, phase, mode,
+                          mut planned_targets, mut planned_starts,
+                          mut out_active, mut out_refresh_period, mut out_refresh_mode,
+                          mut out_ideal_target, mut out_refresh_phase_known,
+                          mut out_skipped_refresh, mut out_target, mut out_step,
+                          mut out_planned_next)
+}
+
+@export("la_fpacing_initial_latency")
+pub fn la_fpacing_initial_latency(latency: f64, ticks_per_ms: f64) -> f64 {
+    if latency <= 0.0 { 20.0 * ticks_per_ms } else { latency }
+}
+
+@export("la_fpacing_decay_gpu_late")
+pub fn la_fpacing_decay_gpu_late(gpu_late_ms: f64) -> f64 {
+    gpu_late_ms * 0.995
+}
+
+@export("la_fpacing_update_horizon")
+pub fn la_fpacing_update_horizon(period: i64, refresh: i64, latency: f64, ticks_per_ms: f64) -> i64 {
+    max_i64((100.0 * ticks_per_ms).to_i64(),
+            2 * max_i64(period, refresh) + refresh + latency.to_i64())
+}
+
+@export("la_fpacing_should_reanchor")
+pub fn la_fpacing_should_reanchor(active: u32, target: i64, now: i64, horizon: i64) -> bool {
+    active != 0 && target > now && target - now > horizon
+}
+
+/// Pure body of `Update` with the period and pre-measured ages supplied.
+/// `need_ms`/`bound_ms` pass through unchanged when `sample_count < 16`.
+@export("la_fpacing_update_from_period")
+pub fn la_fpacing_update_from_period(active: u32, refresh_period: i64, refresh_mode: i64,
+                                     ideal_target: i64, refresh_phase_known: u32,
+                                     target: i64, latency: f64, step: f64, planned_next: u32,
+                                     sample_count: u32, gpu_late_ms: f64,
+                                     need_ms: f64, bound_ms: f64, reanchors: u64,
+                                     p50: f64, p98: f64,
+                                     now: i64, ticks_per_ms: f64,
+                                     period: i64, refresh: i64, phase: i64, mode: i64,
+                                     mut planned_targets: [i64], mut planned_starts: [i64],
+                                     mut out_active: u32, mut out_refresh_period: i64,
+                                     mut out_refresh_mode: i64, mut out_ideal_target: i64,
+                                     mut out_refresh_phase_known: u32, mut out_skipped_refresh: u32,
+                                     mut out_target: i64, mut out_latency: f64,
+                                     mut out_step: f64, mut out_planned_next: u32,
+                                     mut out_gpu_late_ms: f64, mut out_need_ms: f64,
+                                     mut out_bound_ms: f64, mut out_reanchors: u64) -> i64 {
+    let new_latency = la_fpacing_initial_latency(latency, ticks_per_ms)
+    let new_gpu_late = la_fpacing_decay_gpu_late(gpu_late_ms)
+    let new_need = need_ms
+    let new_bound = bound_ms
+    if sample_count >= 16 {
+        la_fpacing_choose_latency(new_latency, step, new_gpu_late, p50, p98, ticks_per_ms,
+                                  mut new_latency, mut new_need, mut new_bound)
+    }
+    let horizon = la_fpacing_update_horizon(period, refresh, new_latency, ticks_per_ms)
+    let new_active = active
+    let new_reanchors = reanchors
+    if la_fpacing_should_reanchor(active, target, now, horizon) {
+        new_active = 0
+        new_reanchors += 1
+    }
+    let step_out = advance_refresh_state(new_active, refresh_period, refresh_mode, ideal_target,
+                                        refresh_phase_known, target, new_latency, step, planned_next,
+                                        now, period, ticks_per_ms, refresh, phase, mode,
+                                        mut planned_targets, mut planned_starts,
+                                        mut out_active, mut out_refresh_period, mut out_refresh_mode,
+                                        mut out_ideal_target, mut out_refresh_phase_known,
+                                        mut out_skipped_refresh, mut out_target, mut out_step,
+                                        mut out_planned_next)
+    out_latency = new_latency
+    out_gpu_late_ms = new_gpu_late
+    out_need_ms = new_need
+    out_bound_ms = new_bound
+    out_reanchors = new_reanchors
+    step_out
+}
+
+test "wanted flags and constants" {
+    assert la_fpacing_wanted(0b01011)
+    assert !la_fpacing_wanted(0b01010)
+    assert !la_fpacing_wanted(0b01111)
+    assert !la_fpacing_wanted(0b01001)
+    assert !la_fpacing_wanted(0b00011)
+    assert !la_fpacing_wanted(0b11011)
+    assert la_fpacing_latency_start_ms() == 20.0
+    assert la_fpacing_latency_min_ms() == 4.0
+    assert la_fpacing_latency_max_ms() == 45.0
+    assert la_fpacing_need_margin_ms() == 0.5
+    assert la_fpacing_coupling_margin_ms() == 1.5
+    assert la_fpacing_rise_ms_per_frame() == 1.0
+    assert la_fpacing_fall_ms_per_frame() == 0.1
+    assert la_fpacing_step_average() == 0.05
+    assert la_fpacing_latency_samples() == 128
+    assert la_fpacing_latency_samples_to_decide() == 16
+    assert la_fpacing_gpu_late_decay() == 0.995
+}
+
+test "note_ready and note_screen boundaries" {
+    let samples: [f32; 128] = [0.0; 128]
+    let next: u32 = 0
+    let count: u32 = 0
+    assert !la_fpacing_note_ready(mut samples, mut next, mut count, 0.0)
+    assert !la_fpacing_note_ready(mut samples, mut next, mut count, -1.0)
+    assert !la_fpacing_note_ready(mut samples, mut next, mut count, 250.0001)
+    assert !la_fpacing_note_ready(mut samples, mut next, mut count, f64.from_bits(0x7ff0000000000000))
+    assert next == 0 && count == 0
+    assert la_fpacing_note_ready(mut samples, mut next, mut count, 250.0)
+    assert next == 1 && count == 1 && samples[0] == 250.0
+    assert la_fpacing_note_ready(mut samples, mut next, mut count, 0.5)
+    assert next == 2 && count == 2
+    let late: f64 = 0.0
+    assert !la_fpacing_note_screen(mut late, 0.5)
+    assert !la_fpacing_note_screen(mut late, 20.0)
+    assert la_fpacing_note_screen(mut late, f64.from_bits(0x7ff8000000000000))
+    assert late == 0.0
+    assert la_fpacing_note_screen(mut late, 10.0)
+    assert late == 10.0
+    assert la_fpacing_note_screen(mut late, 19.999)
+    assert late == 19.999
+    assert la_fpacing_note_screen(mut late, 5.0)
+    assert late == 19.999
+}
+
+test "measure percentiles, empty and unsorted input" {
+    let samples: [f32; 128] = [0.0; 128]
+    let p50: f64 = 99.0
+    let p98: f64 = 99.0
+    la_fpacing_measure(samples, 0, mut p50, mut p98)
+    assert p50 == 0.0 && p98 == 0.0
+    samples[0] = 10.0
+    samples[1] = 30.0
+    samples[2] = 20.0
+    samples[3] = 40.0
+    la_fpacing_measure(samples, 4, mut p50, mut p98)
+    assert p50 == 30.0 && p98 == 40.0
+    la_fpacing_measure(samples, 1, mut p50, mut p98)
+    assert p50 == 10.0 && p98 == 10.0
+    la_fpacing_measure(samples, 200, mut p50, mut p98)
+    assert p50 == 0.0 && p98 == 20.0
+}
+
+test "choose_latency clamps, bounds and rate limits" {
+    let latency: f64 = 100.0
+    let need: f64 = 0.0
+    let bound: f64 = 0.0
+    la_fpacing_choose_latency(100.0, 0.0, 0.0, 10.0, 10.0, 10.0, mut latency, mut need, mut bound)
+    assert latency == 105.0 && need == 10.5 && bound == 45.0
+    la_fpacing_choose_latency(100.0, 100.0, 0.0, 10.0, 10.0, 10.0, mut latency, mut need, mut bound)
+    assert bound == 18.5 && latency == 105.0
+    la_fpacing_choose_latency(0.0, 0.0, 0.0, 10.0, 10.0, 10.0, mut latency, mut need, mut bound)
+    assert latency == 10.0
+    la_fpacing_choose_latency(1000.0, 0.0, 0.0, 10.0, 10.0, 10.0, mut latency, mut need, mut bound)
+    assert latency == 999.0
+    la_fpacing_choose_latency(0.0, 0.0, 0.0, f64.from_bits(0x7ff8000000000000), 10.0, 10.0, mut latency, mut need, mut bound)
+    assert latency == 10.0
+}
+
+test "advance records planned entry and updates step average" {
+    let targets: [i64; 64] = [0; 64]
+    let starts: [i64; 64] = [0; 64]
+    let active: u32 = 0
+    let target: i64 = 0
+    let step: f64 = 0.0
+    let next: u32 = 0
+    assert la_fpacing_advance(0, 100, 50, 10.0, 200.0, 0, 0.0, 0, mut targets, mut starts,
+                              mut active, mut target, mut step, mut next) == 0
+    assert target == 300 && active == 1 && next == 1 && targets[0] == 300 && starts[0] == 100
+    assert la_fpacing_advance(1, 110, 50, 10.0, 200.0, 300, 0.0, 1, mut targets, mut starts,
+                              mut active, mut target, mut step, mut next) == 50
+    assert target == 350 && step == 50.0 && next == 2
+    assert la_fpacing_advance(1, 120, 50, 10.0, 200.0, 350, 50.0, 2, mut targets, mut starts,
+                              mut active, mut target, mut step, mut next) == 50
+    assert target == 400 && step == 50.0
+}
+
+test "advance_refresh phase, mode reset and boundary rounding" {
+    let targets: [i64; 64] = [0; 64]
+    let starts: [i64; 64] = [0; 64]
+    let active: u32 = 0
+    let refresh_period: i64 = 0
+    let refresh_mode: i64 = 0
+    let ideal: i64 = 0
+    let phase_known: u32 = 0
+    let skipped: u32 = 0
+    let target: i64 = 0
+    let step: f64 = 0.0
+    let next: u32 = 0
+    assert la_fpacing_advance_refresh(0, 0, 0, 0, 0, 0, 100.0, 0.0, 0, 100, 50, 10.0, 0, 0, 0,
+                                      mut targets, mut starts, mut active, mut refresh_period,
+                                      mut refresh_mode, mut ideal, mut phase_known, mut skipped,
+                                      mut target, mut step, mut next) == 0
+    assert target == 200 && active == 1
+    assert la_fpacing_advance_refresh(1, 0, 0, 0, 0, 200, 100.0, 0.0, 1, 120, 50, 10.0, 100, 0, 0,
+                                     mut targets, mut starts, mut active, mut refresh_period,
+                                     mut refresh_mode, mut ideal, mut phase_known, mut skipped,
+                                     mut target, mut step, mut next) == 0
+    assert target == 220 && refresh_period == 100 && phase_known == 0 && step == 0.0
+}
+
+test "update helpers and reanchor horizon" {
+    assert la_fpacing_initial_latency(0.0, 10.0) == 200.0
+    assert la_fpacing_initial_latency(-1.0, 10.0) == 200.0
+    assert la_fpacing_initial_latency(5.0, 10.0) == 5.0
+    assert la_fpacing_decay_gpu_late(100.0) == 99.5
+    assert la_fpacing_update_horizon(50, 100, 200.0, 10.0) == 1000
+    assert la_fpacing_update_horizon(50, 0, 200.0, 10.0) == 1000
+    assert la_fpacing_should_reanchor(1, 2000, 1000, 999)
+    assert !la_fpacing_should_reanchor(1, 2000, 1000, 1000)
+    assert !la_fpacing_should_reanchor(0, 2000, 1000, 1000)
+    assert !la_fpacing_should_reanchor(1, 1000, 1000, 0)
+}

@@ -1,0 +1,146 @@
+/// Pure rule subset of src/mc_engine/hooks/guest_work_rules.h.
+///
+/// `ZoneLookup` and `MirrorCarLookup` are templates over caller-owned
+/// state types, so only their pure decisions are ported: indexed-slot
+/// resolution, slot reset, and the sorted-index / linear-scan membership
+/// tests. The `std::map` state store itself is not ported.
+/// Zone slots are `u64` values: `0xffffffffffffffff` is the empty
+/// sentinel (the C++ `nullptr`), any other value is the canonical
+/// guest address (as `u64`) that the slot points at.
+/// Flags: bit 0 = indexed.
+namespace guest_work_rules
+
+/// `ZoneLookup::At(address, index, indexed)`: unindexed lookups always
+/// return the address itself; indexed lookups return the stored slot
+/// value, storing `address` on first use. Out-of-range indexes return
+/// `address` without mutation (the C++ version is undefined there).
+@export("la_gwork_zone_resolve")
+pub fn la_gwork_zone_resolve(address: u32, index: u32, flags: u32, mut slots: [u64]) -> u32 {
+    if (flags & 1) == 0 { return address }
+    if index.to_u64() >= slots.len() { return address }
+    let slot = slots[index.to_u64()]
+    if slot != 0xffffffffffffffff { return slot.to_u32() }
+    slots[index.to_u64()] = address.to_u64()
+    address
+}
+
+/// `ZoneLookup::Reset` for the slot array only: every slot becomes empty.
+/// The `std::map` state store is caller-owned and not ported.
+@export("la_gwork_zone_reset")
+pub fn la_gwork_zone_reset(mut slots: [u64]) {
+    let i: u64 = 0
+    while i < slots.len() {
+        slots[i] = 0xffffffffffffffff
+        i += 1
+    }
+}
+
+/// `MirrorCarLookup::Build` for the indexed path: copies the first
+/// `count` items into `index` and sorts them ascending. `count` is
+/// clamped to both slice lengths. Unindexed builds leave `index`
+/// untouched (the C++ version only records the flag).
+@export("la_gwork_mirror_build_index")
+pub fn la_gwork_mirror_build_index(items: [u32], count: u32, flags: u32, mut index: [u32]) {
+    if (flags & 1) == 0 { return }
+    let n = count
+    if n > items.len().to_u32() { n = items.len().to_u32() }
+    if n > index.len().to_u32() { n = index.len().to_u32() }
+    let i: u64 = 0
+    while i < n.to_u64() {
+        index[i] = items[i]
+        i += 1
+    }
+    let a: u64 = 0
+    while a < n.to_u64() {
+        let best = a
+        let j: u64 = a + 1
+        while j < n.to_u64() {
+            if index[j] < index[best] { best = j }
+            j += 1
+        }
+        if best != a {
+            let tmp = index[a]
+            index[a] = index[best]
+            index[best] = tmp
+        }
+        a += 1
+    }
+}
+
+@export("la_gwork_mirror_contains_indexed")
+pub fn la_gwork_mirror_contains_indexed(index: [u32], count: u32, item: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = if count.to_u64() < index.len() { count.to_u64() } else { index.len() }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if index[mid] < item { lo = mid + 1 }
+        else if index[mid] > item { hi = mid }
+        else { return true }
+    }
+    false
+}
+
+@export("la_gwork_mirror_contains_linear")
+pub fn la_gwork_mirror_contains_linear(items: [u32], count: u32, item: u32) -> bool {
+    let n = if count.to_u64() < items.len() { count.to_u64() } else { items.len() }
+    let i: u64 = 0
+    while i < n {
+        if items[i] == item { return true }
+        i += 1
+    }
+    false
+}
+
+/// `MirrorCarLookup::Contains`: indexed lookups binary-search `index`,
+/// unindexed lookups scan `items`. `count` is clamped to slice lengths.
+@export("la_gwork_mirror_contains")
+pub fn la_gwork_mirror_contains(items: [u32], count: u32, item: u32, flags: u32, index: [u32]) -> bool {
+    if (flags & 1) != 0 { la_gwork_mirror_contains_indexed(index, count, item) }
+    else { la_gwork_mirror_contains_linear(items, count, item) }
+}
+
+test "zone resolve: unindexed always returns address, indexed stores once" {
+    let slots: [u64; 4] = [0xffffffffffffffff; 4]
+    assert la_gwork_zone_resolve(42, 0, 0, mut slots) == 42
+    assert slots[0] == 0xffffffffffffffff
+    assert la_gwork_zone_resolve(42, 1, 1, mut slots) == 42
+    assert slots[1] == 42
+    assert la_gwork_zone_resolve(99, 1, 1, mut slots) == 42
+    assert la_gwork_zone_resolve(0, 2, 1, mut slots) == 0
+    assert slots[2] == 0
+    assert la_gwork_zone_resolve(7, 2, 1, mut slots) == 0
+    assert la_gwork_zone_resolve(7, 99, 1, mut slots) == 7
+    la_gwork_zone_reset(mut slots)
+    assert slots[1] == 0xffffffffffffffff && slots[2] == 0xffffffffffffffff
+    assert la_gwork_zone_resolve(99, 1, 1, mut slots) == 99
+}
+
+test "mirror build sorts only the indexed path and clamps count" {
+    let items: [u32; 5] = [30, 10, 20, 40, 50]
+    let index: [u32; 5] = [0; 5]
+    la_gwork_mirror_build_index(items, 4, 1, mut index)
+    assert index[0] == 10 && index[1] == 20 && index[2] == 30 && index[3] == 40 && index[4] == 0
+    la_gwork_mirror_build_index(items, 5, 0, mut index)
+    assert index[0] == 10 && index[3] == 40
+    la_gwork_mirror_build_index(items, 99, 1, mut index)
+    assert index[4] == 50
+    let empty: [u32; 0] = []
+    la_gwork_mirror_build_index(empty, 3, 1, mut index)
+    assert index[0] == 10
+}
+
+test "mirror contains: indexed binary search and linear scan agree" {
+    let items: [u32; 5] = [30, 10, 20, 40, 50]
+    let index: [u32; 5] = [10, 20, 30, 40, 50]
+    for item in 0u32..60 {
+        let want = item == 10 || item == 20 || item == 30 || item == 40 || item == 50
+        assert la_gwork_mirror_contains_indexed(index, 5, item) == want
+        assert la_gwork_mirror_contains_linear(items, 5, item) == want
+        assert la_gwork_mirror_contains(items, 5, item, 1, index) == want
+        assert la_gwork_mirror_contains(items, 5, item, 0, index) == want
+    }
+    assert la_gwork_mirror_contains_indexed(index, 3, 40) == false
+    assert la_gwork_mirror_contains_linear(items, 3, 40) == false
+    assert la_gwork_mirror_contains_linear(items, 99, 50)
+    assert !la_gwork_mirror_contains_indexed(index, 0, 10)
+}

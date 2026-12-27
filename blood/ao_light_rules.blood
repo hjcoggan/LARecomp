@@ -1,0 +1,142 @@
+/// Pure scalar subset of src/gpu/ao_light_rules.h.
+/// The templated Table/Votes/Held/Pick structs are stateful and generic
+/// over Raw, so they are not ported as state; their pure decision logic is
+/// exported as scalar helpers (commonest index, note action, pick decision,
+/// kind index). Boolean inputs are packed into `u32` flags.
+namespace ao_light_rules
+
+@export("la_aolight_slots")
+pub fn la_aolight_slots() -> u32 { 8 }
+
+@export("la_aolight_vehicle_id")
+pub fn la_aolight_vehicle_id(stencil_ids: u32) -> bool {
+    (stencil_ids & 0xFFFFFFFE) != 0
+}
+
+@export("la_aolight_is_direction")
+pub fn la_aolight_is_direction(c0: f32, c1: f32, c2: f32) -> bool {
+    let length = (c0 * c0 + c1 * c1 + c2 * c2).sqrt()
+    (length - 1.0).abs() <= 0.01
+}
+
+@export("la_aolight_worlds_draw")
+pub fn la_aolight_worlds_draw(stencil_ids: u32, c0: f32, c1: f32, c2: f32) -> bool {
+    !la_aolight_vehicle_id(stencil_ids) && la_aolight_is_direction(c0, c1, c2)
+}
+
+/// Flags: bit 0 = pause_view.
+@export("la_aolight_scene_of")
+pub fn la_aolight_scene_of(hour_jumps: u64, flags: u32) -> u64 {
+    (hour_jumps << 1) | (if (flags & 1) != 0 { 1 } else { 0 })
+}
+
+/// Votes census index: [vehicle ? 2 : 0] + [direction ? 1 : 0].
+@export("la_aolight_kind_index")
+pub fn la_aolight_kind_index(stencil_ids: u32, c0: f32, c1: f32, c2: f32) -> u32 {
+    (if la_aolight_vehicle_id(stencil_ids) { 2 } else { 0 }) +
+        (if la_aolight_is_direction(c0, c1, c2) { 1 } else { 0 })
+}
+
+/// Index of the commonest entry (last of equals), or -1 when count == 0.
+/// `counts` holds at least `count` entries.
+@export("la_aolight_commonest_index")
+pub fn la_aolight_commonest_index(counts: [u32], count: u32) -> i64 {
+    if count == 0 { return -1 }
+    let best: i64 = -1
+    let best_draws: u32 = 0
+    let i: u64 = 0
+    while i < count.to_u64() {
+        if best == -1 || counts[i] >= best_draws {
+            best = i.to_i64()
+            best_draws = counts[i]
+        }
+        i += 1
+    }
+    best
+}
+
+/// Table::Note action: 0 = duplicate (found), 1 = inserted, 2 = overflow.
+/// `found` is the matching index, or -1 when no entry matched.
+@export("la_aolight_note_action")
+pub fn la_aolight_note_action(found: i64, count: u32) -> u32 {
+    if found >= 0 && found < count.to_i64() { return 0 }
+    if count < 8 { 1 } else { 2 }
+}
+
+/// Held::Keep decision: keep only when a world commonest exists and not garage.
+/// Flags: bit 0 = world_exists, bit 1 = garage.
+@export("la_aolight_held_keep")
+pub fn la_aolight_held_keep(flags: u32) -> bool {
+    (flags & 1) != 0 && (flags & 2) == 0
+}
+
+/// Pick decision: 0 = no draw, 1 = world, 2 = held, 3 = all.
+/// Flags: bit 0 = all_exists, bit 1 = world_exists, bit 2 = garage,
+/// bit 3 = held_valid. `draws` receives the chosen entry's draw count
+/// (0 for the held light).
+@export("la_aolight_pick_decision")
+pub fn la_aolight_pick_decision(flags: u32, scene: u64, held_scene: u64,
+                                all_draws: u32, world_draws: u32, mut draws: u32) -> u32 {
+    if (flags & 1) == 0 { return 0 }
+    if (flags & 2) != 0 && (flags & 4) == 0 {
+        draws = world_draws
+        return 1
+    }
+    if (flags & 4) == 0 && (flags & 8) != 0 && held_scene == scene {
+        draws = 0
+        return 2
+    }
+    draws = all_draws
+    3
+}
+
+test "vehicle id and direction" {
+    assert !la_aolight_vehicle_id(0)
+    assert !la_aolight_vehicle_id(1)
+    assert la_aolight_vehicle_id(2)
+    assert la_aolight_vehicle_id(0xFFFFFFFF)
+    assert la_aolight_is_direction(1.0, 0.0, 0.0)
+    assert la_aolight_is_direction(0.99, 0.0, 0.0)
+    assert !la_aolight_is_direction(0.98, 0.0, 0.0)
+    assert !la_aolight_is_direction(0.0, 0.0, 0.0)
+    assert !la_aolight_is_direction(f32.from_bits(0x7fc00000), 0.0, 0.0)
+    assert la_aolight_worlds_draw(1, 1.0, 0.0, 0.0)
+    assert !la_aolight_worlds_draw(2, 1.0, 0.0, 0.0)
+    assert !la_aolight_worlds_draw(1, 0.5, 0.0, 0.0)
+}
+
+test "scene and kind index" {
+    assert la_aolight_scene_of(0, 0) == 0
+    assert la_aolight_scene_of(0, 1) == 1
+    assert la_aolight_scene_of(3, 0) == 6
+    assert la_aolight_scene_of(3, 1) == 7
+    assert la_aolight_kind_index(0, 1.0, 0.0, 0.0) == 1
+    assert la_aolight_kind_index(0, 0.5, 0.0, 0.0) == 0
+    assert la_aolight_kind_index(2, 1.0, 0.0, 0.0) == 3
+    assert la_aolight_kind_index(2, 0.5, 0.0, 0.0) == 2
+}
+
+test "commonest, note and held decisions" {
+    let counts: [u32; 4] = [1, 3, 3, 2]
+    assert la_aolight_commonest_index(counts, 0) == -1
+    assert la_aolight_commonest_index(counts, 4) == 2
+    assert la_aolight_commonest_index(counts, 1) == 0
+    assert la_aolight_note_action(0, 1) == 0
+    assert la_aolight_note_action(0, 0) == 1
+    assert la_aolight_note_action(-1, 7) == 1
+    assert la_aolight_note_action(-1, 8) == 2
+    assert la_aolight_held_keep(1)
+    assert !la_aolight_held_keep(3)
+    assert !la_aolight_held_keep(0)
+}
+
+test "pick decision precedence" {
+    let draws: u32 = 99
+    assert la_aolight_pick_decision(1, 0, 0, 5, 9, mut draws) == 3 && draws == 5
+    assert la_aolight_pick_decision(0, 0, 0, 5, 9, mut draws) == 0
+    assert la_aolight_pick_decision(3, 0, 0, 5, 9, mut draws) == 1 && draws == 9
+    assert la_aolight_pick_decision(7, 0, 0, 5, 9, mut draws) == 3 && draws == 5
+    assert la_aolight_pick_decision(9, 4, 4, 5, 9, mut draws) == 2 && draws == 0
+    assert la_aolight_pick_decision(9, 4, 5, 5, 9, mut draws) == 3 && draws == 5
+    assert la_aolight_pick_decision(13, 4, 4, 5, 9, mut draws) == 3 && draws == 5
+}

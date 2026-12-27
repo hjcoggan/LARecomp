@@ -1,0 +1,461 @@
+/// Pure scalar subset of src/gpu/cabin_mirror_rules.h.
+/// Vector functions take components and write results through `mut` outputs.
+/// Boolean inputs are packed into `u32` flags (bit 0 = first, bit 1 = second).
+/// Class values follow car_mirror_patch_rules.h: 0=None, 1=Paint, 2=Glass,
+/// 3=Tyre, 4=Chrome, 5=Light, 6=Interior, 7=Other.
+/// Measure takes slices; out-of-range indices return the zero aperture
+/// (the C++ version has undefined behaviour there).
+namespace cabin_mirror_rules
+
+priv fn dot3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    ax * bx + ay * by + az * bz
+}
+
+priv fn normalize3(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let l = (x * x + y * y + z * z).sqrt()
+    if l > 1e-12 { (x / l, y / l, z / l) } else { (0.0, 0.0, 0.0) }
+}
+
+priv fn cross3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> (f64, f64, f64) {
+    (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+}
+
+priv fn reflect3(dx: f64, dy: f64, dz: f64, nx: f64, ny: f64, nz: f64) -> (f64, f64, f64) {
+    let d = 2.0 * dot3(dx, dy, dz, nx, ny, nz)
+    (dx - nx * d, dy - ny * d, dz - nz * d)
+}
+
+@export("la_cmirror_reader")
+pub fn la_cmirror_reader() -> u32 { 4 }
+
+@export("la_cmirror_glass_index")
+pub fn la_cmirror_glass_index() -> u32 { 2 }
+
+@export("la_cmirror_mask_width")
+pub fn la_cmirror_mask_width() -> u32 { 256 }
+
+@export("la_cmirror_mask_height")
+pub fn la_cmirror_mask_height() -> u32 { 64 }
+
+@export("la_cmirror_refresh_ms")
+pub fn la_cmirror_refresh_ms() -> i64 { 500 }
+
+@export("la_cmirror_cross")
+pub fn la_cmirror_cross(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64,
+                        mut out_x: f64, mut out_y: f64, mut out_z: f64) {
+    let (x, y, z) = cross3(ax, ay, az, bx, by, bz)
+    out_x = x
+    out_y = y
+    out_z = z
+}
+
+@export("la_cmirror_vector")
+pub fn la_cmirror_vector(px: f64, py: f64, pz: f64,
+                         m00: f64, m01: f64, m02: f64, m03: f64,
+                         m10: f64, m11: f64, m12: f64, m13: f64,
+                         m20: f64, m21: f64, m22: f64, m23: f64,
+                         m30: f64, m31: f64, m32: f64, m33: f64,
+                         mut out_x: f64, mut out_y: f64, mut out_z: f64) {
+    out_x = px * m00 + py * m10 + pz * m20
+    out_y = px * m01 + py * m11 + pz * m21
+    out_z = px * m02 + py * m12 + pz * m22
+}
+
+@export("la_cmirror_point")
+pub fn la_cmirror_point(px: f64, py: f64, pz: f64,
+                        m00: f64, m01: f64, m02: f64, m03: f64,
+                        m10: f64, m11: f64, m12: f64, m13: f64,
+                        m20: f64, m21: f64, m22: f64, m23: f64,
+                        m30: f64, m31: f64, m32: f64, m33: f64,
+                        mut out_x: f64, mut out_y: f64, mut out_z: f64) {
+    out_x = px * m00 + py * m10 + pz * m20 + m30
+    out_y = px * m01 + py * m11 + pz * m21 + m31
+    out_z = px * m02 + py * m12 + pz * m22 + m32
+}
+
+@export("la_cmirror_class_may_be_cabin")
+pub fn la_cmirror_class_may_be_cabin(cls: u32) -> bool {
+    cls == 2 || cls == 4 || cls == 6 || cls == 7 || cls == 0
+}
+
+/// Flags: bit 0 = valid.
+@export("la_cmirror_shape_may_be_cabin")
+pub fn la_cmirror_shape_may_be_cabin(flags: u32, triangles: u32, area: f32, flat: f32, extent: f32) -> bool {
+    (flags & 1) != 0 && triangles >= 2 && triangles <= 60 && area >= 0.004 && area <= 0.06 &&
+        flat >= 0.95 && extent <= 0.40
+}
+
+@export("la_cmirror_is_cabin_candidate")
+pub fn la_cmirror_is_cabin_candidate(flags: u32, triangles: u32, area: f32, flat: f32, extent: f32,
+                                    left: f64, right: f64, bottom: f64, top: f64, cls: u32) -> bool {
+    if !la_cmirror_shape_may_be_cabin(flags, triangles, area, flat, extent) { return false }
+    let width = right - left
+    let height = top - bottom
+    height > 0.0 && width >= 2.0 * height && width <= 0.40 && la_cmirror_class_may_be_cabin(cls)
+}
+
+@export("la_cmirror_body_can_have_mirror")
+pub fn la_cmirror_body_can_have_mirror(width: f64) -> bool { width >= 1.15 }
+
+@export("la_cmirror_score")
+pub fn la_cmirror_score(cx: f64, cy: f64, cz: f64, nx: f64, ny: f64, nz: f64,
+                        ex: f64, ey: f64, ez: f64) -> f64 {
+    let lateral = cx.abs()
+    let above = cy - ey
+    let ahead = ez - cz
+    if lateral > 0.08 || above < 0.015 || above > 0.75 || ahead < 0.04 || ahead > 1.5 ||
+        nz < 0.85 || ny.abs() > 0.50 { return -1.0 }
+    (1.0 - lateral / 0.08) + nz
+}
+
+/// Flags: bit 0 = needed, bit 1 = previous_needed.
+@export("la_cmirror_prefer_patch")
+pub fn la_cmirror_prefer_patch(flags: u32, score: f64, previous_score: f64) -> bool {
+    let needed = (flags & 1) != 0
+    let previous_needed = (flags & 2) != 0
+    if needed != previous_needed { needed } else { score > previous_score }
+}
+
+@export("la_cmirror_aim_normal")
+pub fn la_cmirror_aim_normal(ex: f64, ey: f64, ez: f64, cx: f64, cy: f64, cz: f64,
+                             rx: f64, ry: f64, rz: f64,
+                             mut out_x: f64, mut out_y: f64, mut out_z: f64) {
+    let (a1, a2, a3) = normalize3(ex - cx, ey - cy, ez - cz)
+    let (b1, b2, b3) = normalize3(rx, ry, rz)
+    let (x, y, z) = normalize3(a1 + b1, a2 + b2, a3 + b3)
+    out_x = x
+    out_y = y
+    out_z = z
+}
+
+@export("la_cmirror_virtual_offset")
+pub fn la_cmirror_virtual_offset(ex: f64, ey: f64, ez: f64, cx: f64, cy: f64, cz: f64,
+                                 nx: f64, ny: f64, nz: f64,
+                                 mut out_x: f64, mut out_y: f64, mut out_z: f64) {
+    let s = 2.0 * dot3(cx - ex, cy - ey, cz - ez, nx, ny, nz)
+    out_x = nx * s
+    out_y = ny * s
+    out_z = nz * s
+}
+
+priv fn pack_component(v: f64) -> u32 {
+    std.f64.round(v * 125.0).to_i32().to_u32() & 1023
+}
+
+@export("la_cmirror_pack_offset")
+pub fn la_cmirror_pack_offset(x: f64, y: f64, z: f64) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) ||
+        x < -4.0 || x > 4.0 || y < -4.0 || y > 4.0 || z < -4.0 || z > 4.0 || !(z > 0.0) {
+        return 0
+    }
+    (1 << 30) | pack_component(x) | (pack_component(y) << 10) | (pack_component(z) << 20)
+}
+
+@export("la_cmirror_unpack_offset")
+pub fn la_cmirror_unpack_offset(tag: u32, mut out_x: f64, mut out_y: f64, mut out_z: f64) {
+    if (tag & (1 << 30)) == 0 {
+        out_x = 0.0
+        out_y = 0.0
+        out_z = 0.0
+        return
+    }
+    out_x = (((tag & 1023) ^ 512).to_i32() - 512).to_f64() / 125.0
+    out_y = ((((tag >> 10) & 1023) ^ 512).to_i32() - 512).to_f64() / 125.0
+    out_z = ((((tag >> 20) & 1023) ^ 512).to_i32() - 512).to_f64() / 125.0
+}
+
+@export("la_cmirror_offset_in_rear_axes")
+pub fn la_cmirror_offset_in_rear_axes(ox: f64, oy: f64, oz: f64,
+                                      rx: f64, ry: f64, rz: f64,
+                                      ux: f64, uy: f64, uz: f64,
+                                      bx: f64, by: f64, bz: f64,
+                                      mut out_x: f64, mut out_y: f64, mut out_z: f64) {
+    out_x = ux * oy - rx * ox + bx * oz
+    out_y = uy * oy - ry * ox + by * oz
+    out_z = uz * oy - rz * ox + bz * oz
+}
+
+@export("la_cmirror_is_blocker")
+pub fn la_cmirror_is_blocker(ps: u64, cls: u32, flags: u32) -> bool {
+    let see_through = ps == 0x4594B239C3B63D42 || ps == 0xFD705246ABE541BC || ps == 0x4ECA6B7EB23F204C
+    !see_through && cls != 3 && cls != 5 && ((flags & 1) != 0 || cls == 6)
+}
+
+/// Flags: bit 0 = valid. Stats scalars follow ShapeMayBeCabin; normal and
+/// centroid are f32 in the C++ PatchStats.
+@export("la_cmirror_measure")
+pub fn la_cmirror_measure(flags: u32, triangles: u32, area: f32, flat: f32, extent: f32,
+                          nx: f32, ny: f32, nz: f32, cx: f32, cy: f32, cz: f32,
+                          positions: [f32], indices: [u32],
+                          mut out_ax: f64, mut out_ay: f64, mut out_az: f64,
+                          mut out_ux: f64, mut out_uy: f64, mut out_uz: f64,
+                          mut out_left: f64, mut out_right: f64,
+                          mut out_bottom: f64, mut out_top: f64) {
+    out_ax = 0.0
+    out_ay = 0.0
+    out_az = 0.0
+    out_ux = 0.0
+    out_uy = 0.0
+    out_uz = 0.0
+    out_left = 0.0
+    out_right = 0.0
+    out_bottom = 0.0
+    out_top = 0.0
+    if !la_cmirror_shape_may_be_cabin(flags, triangles, area, flat, extent) { return }
+    if indices.len() > 180 { return }
+    let n_x = nx.to_f64()
+    let n_y = ny.to_f64()
+    let n_z = nz.to_f64()
+    let c_x = cx.to_f64()
+    let c_y = cy.to_f64()
+    let c_z = cz.to_f64()
+    let uniq: [u32; 180] = [0; 180]
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < indices.len() {
+        uniq[count] = indices[i]
+        count += 1
+        i += 1
+    }
+    // Insertion sort (count <= 180).
+    let a: u64 = 1
+    while a < count {
+        let j = a
+        while j > 0 && uniq[j - 1] > uniq[j] {
+            let tmp = uniq[j - 1]
+            uniq[j - 1] = uniq[j]
+            uniq[j] = tmp
+            j -= 1
+        }
+        a += 1
+    }
+    let unique_count: u64 = 0
+    let prev: u32 = 0
+    let k: u64 = 0
+    while k < count {
+        if k == 0 || uniq[k] != prev {
+            uniq[unique_count] = uniq[k]
+            unique_count += 1
+            prev = uniq[k]
+        }
+        k += 1
+    }
+    let xx = 0.0
+    let xy = 0.0
+    let yy = 0.0
+    let (bx, by, bz): (f64, f64, f64) = if n_y.abs() < 0.9 { (0.0, 1.0, 0.0) } else { (1.0, 0.0, 0.0) }
+    let (x1, x2, x3) = normalize3(by * n_z - bz * n_y, bz * n_x - bx * n_z, bx * n_y - by * n_x)
+    let (y1, y2, y3) = (n_y * x3 - n_z * x2, n_z * x1 - n_x * x3, n_x * x2 - n_y * x1)
+    let q: u64 = 0
+    while q < unique_count {
+        let idx = uniq[q].to_u64()
+        if idx * 3 + 2 >= positions.len() { return }
+        let px = positions[idx * 3].to_f64() - c_x
+        let py = positions[idx * 3 + 1].to_f64() - c_y
+        let pz = positions[idx * 3 + 2].to_f64() - c_z
+        let u = px * x1 + py * x2 + pz * x3
+        let v = px * y1 + py * y2 + pz * y3
+        xx += u * u
+        xy += u * v
+        yy += v * v
+        q += 1
+    }
+    let angle = 0.5 * std.f64.atan2(2.0 * xy, xx - yy)
+    let ca = std.f64.cos(angle)
+    let sa = std.f64.sin(angle)
+    let ax = x1 * ca + y1 * sa
+    let ay = x2 * ca + y2 * sa
+    let az = x3 * ca + y3 * sa
+    let (ux, uy, uz) = (n_y * az - n_z * ay, n_z * ax - n_x * az, n_x * ay - n_y * ax)
+    out_ax = ax
+    out_ay = ay
+    out_az = az
+    out_ux = ux
+    out_uy = uy
+    out_uz = uz
+    let left = 0.0
+    let right = 0.0
+    let bottom = 0.0
+    let top = 0.0
+    let r: u64 = 0
+    while r < indices.len() {
+        let idx = indices[r].to_u64()
+        if idx * 3 + 2 >= positions.len() { return }
+        let px = positions[idx * 3].to_f64() - c_x
+        let py = positions[idx * 3 + 1].to_f64() - c_y
+        let pz = positions[idx * 3 + 2].to_f64() - c_z
+        let u = px * ax + py * ay + pz * az
+        let v = px * ux + py * uy + pz * uz
+        if u < left { left = u }
+        if u > right { right = u }
+        if v < bottom { bottom = v }
+        if v > top { top = v }
+        r += 1
+    }
+    out_left = left
+    out_right = right
+    out_bottom = bottom
+    out_top = top
+}
+
+@export("la_cmirror_mask_projection")
+pub fn la_cmirror_mask_projection(ax: f64, ay: f64, az: f64, ux: f64, uy: f64, uz: f64,
+                                 left: f64, right: f64, bottom: f64, top: f64,
+                                 cx: f64, cy: f64, cz: f64,
+                                 onx: f64, ony: f64, onz: f64,
+                                 ex: f64, ey: f64, ez: f64,
+                                 mut m00: f64, mut m01: f64, mut m02: f64, mut m03: f64,
+                                 mut m10: f64, mut m11: f64, mut m12: f64, mut m13: f64,
+                                 mut m20: f64, mut m21: f64, mut m22: f64, mut m23: f64,
+                                 mut m30: f64, mut m31: f64, mut m32: f64, mut m33: f64) {
+    let (rax, ray, raz) = reflect3(ax, ay, az, onx, ony, onz)
+    let (rux, ruy, ruz) = reflect3(ux, uy, uz, onx, ony, onz)
+    let (nx, ny, nz) = normalize3(rax * ruz - ray * ruy, raz * rux - rax * ruz, rax * ruy - ray * rux)
+    if dot3(nx, ny, nz, onx, ony, onz) < 0.0 {
+        nx = -nx
+        ny = -ny
+        nz = -nz
+    }
+    let dx = cx - ex
+    let dy = cy - ey
+    let dz = cz - ez
+    let distance = dot3(dx, dy, dz, nx, ny, nz)
+    let width = right - left
+    let height = top - bottom
+    let wx = nx / distance
+    let wy = ny / distance
+    let wz = nz / distance
+    let xx = rax * (2.0 / width) - wx * ((left + right + 2.0 * dot3(dx, dy, dz, rax, ray, raz)) / width)
+    let xy = ray * (2.0 / width) - wy * ((left + right + 2.0 * dot3(dx, dy, dz, rax, ray, raz)) / width)
+    let xz = raz * (2.0 / width) - wz * ((left + right + 2.0 * dot3(dx, dy, dz, rax, ray, raz)) / width)
+    let yx = rux * (2.0 / height) - wx * ((bottom + top + 2.0 * dot3(dx, dy, dz, rux, ruy, ruz)) / height)
+    let yy = ruy * (2.0 / height) - wy * ((bottom + top + 2.0 * dot3(dx, dy, dz, rux, ruy, ruz)) / height)
+    let yz = ruz * (2.0 / height) - wz * ((bottom + top + 2.0 * dot3(dx, dy, dz, rux, ruy, ruz)) / height)
+    m00 = xx
+    m10 = xy
+    m20 = xz
+    m30 = -dot3(ex, ey, ez, xx, xy, xz)
+    m01 = yx
+    m11 = yy
+    m21 = yz
+    m31 = -dot3(ex, ey, ez, yx, yy, yz)
+    m02 = wx
+    m12 = wy
+    m22 = wz
+    m32 = -1.0 - 0.005 / distance - dot3(ex, ey, ez, wx, wy, wz)
+    m03 = wx
+    m13 = wy
+    m23 = wz
+    m33 = -dot3(ex, ey, ez, wx, wy, wz)
+}
+
+/// Flags: bit 0 = valid, bit 1 = parts_changed.
+@export("la_cmirror_refresh")
+pub fn la_cmirror_refresh(flags: u32, eye_motion: f64, elapsed_ms: i64) -> bool {
+    (flags & 1) == 0 || (flags & 2) != 0 || eye_motion >= 0.08 ||
+        (eye_motion >= 0.005 && elapsed_ms >= 500)
+}
+
+test "constants and class membership" {
+    assert la_cmirror_reader() == 4
+    assert la_cmirror_glass_index() == 2
+    assert la_cmirror_mask_width() == 256
+    assert la_cmirror_mask_height() == 64
+    assert la_cmirror_refresh_ms() == 500
+    assert la_cmirror_class_may_be_cabin(0)
+    assert la_cmirror_class_may_be_cabin(2)
+    assert la_cmirror_class_may_be_cabin(4)
+    assert la_cmirror_class_may_be_cabin(6)
+    assert la_cmirror_class_may_be_cabin(7)
+    assert !la_cmirror_class_may_be_cabin(1)
+    assert !la_cmirror_class_may_be_cabin(3)
+    assert !la_cmirror_class_may_be_cabin(5)
+    assert !la_cmirror_class_may_be_cabin(8)
+    assert !la_cmirror_class_may_be_cabin(0xFFFFFFFF)
+}
+
+test "cross, vector and point" {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    la_cmirror_cross(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, mut x, mut y, mut z)
+    assert x == 0.0 && y == 0.0 && z == 1.0
+    la_cmirror_cross(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, mut x, mut y, mut z)
+    assert x == -3.0 && y == 6.0 && z == -3.0
+    la_cmirror_vector(1.0, 2.0, 3.0,
+                      1.0, 0.0, 0.0, 9.0, 0.0, 1.0, 0.0, 9.0, 0.0, 0.0, 1.0, 9.0,
+                      10.0, 20.0, 30.0, 40.0, mut x, mut y, mut z)
+    assert x == 1.0 && y == 2.0 && z == 3.0
+    la_cmirror_point(1.0, 2.0, 3.0,
+                     1.0, 0.0, 0.0, 9.0, 0.0, 1.0, 0.0, 9.0, 0.0, 0.0, 1.0, 9.0,
+                     10.0, 20.0, 30.0, 40.0, mut x, mut y, mut z)
+    assert x == 11.0 && y == 22.0 && z == 33.0
+}
+
+test "shape and cabin candidate boundaries" {
+    assert la_cmirror_shape_may_be_cabin(1, 2, 0.004, 0.95, 0.40)
+    assert la_cmirror_shape_may_be_cabin(1, 60, 0.06, 1.0, 0.0)
+    assert !la_cmirror_shape_may_be_cabin(1, 1, 0.01, 1.0, 0.1)
+    assert !la_cmirror_shape_may_be_cabin(1, 61, 0.01, 1.0, 0.1)
+    assert !la_cmirror_shape_may_be_cabin(1, 2, 0.0039, 1.0, 0.1)
+    assert !la_cmirror_shape_may_be_cabin(1, 2, 0.0601, 1.0, 0.1)
+    assert !la_cmirror_shape_may_be_cabin(1, 2, 0.01, 0.949, 0.1)
+    assert !la_cmirror_shape_may_be_cabin(1, 2, 0.01, 1.0, 0.41)
+    assert !la_cmirror_shape_may_be_cabin(0, 2, 0.01, 1.0, 0.1)
+    assert la_cmirror_is_cabin_candidate(1, 17, 0.017, 0.99, 0.1, -0.08, 0.08, -0.04, 0.04, 2)
+    assert !la_cmirror_is_cabin_candidate(1, 17, 0.017, 0.99, 0.1, -0.08, 0.08, 0.04, 0.04, 2)
+    assert !la_cmirror_is_cabin_candidate(1, 17, 0.017, 0.99, 0.1, -0.08, 0.08, -0.04, 0.04, 1)
+    assert la_cmirror_body_can_have_mirror(1.15)
+    assert !la_cmirror_body_can_have_mirror(1.149)
+}
+
+test "score, prefer, aim and virtual offset" {
+    assert la_cmirror_score(0.0, 0.1, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0) == 2.0
+    assert la_cmirror_score(0.09, 0.1, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0) == -1.0
+    assert la_cmirror_score(0.0, 0.1, 0.0, 0.0, 0.0, 0.84, 0.0, 0.0, 1.0) == -1.0
+    assert la_cmirror_prefer_patch(1, 0.5, 0.9)
+    assert !la_cmirror_prefer_patch(2, 0.9, 0.5)
+    assert la_cmirror_prefer_patch(0, 0.9, 0.5)
+    assert !la_cmirror_prefer_patch(0, 0.5, 0.9)
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    la_cmirror_aim_normal(0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, mut x, mut y, mut z)
+    assert x == 0.0 && y == 0.0 && z == 0.0
+    la_cmirror_virtual_offset(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, mut x, mut y, mut z)
+    assert x == 2.0 && y == 0.0 && z == 0.0
+    la_cmirror_offset_in_rear_axes(1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                                   mut x, mut y, mut z)
+    assert x == -1.0 && y == 2.0 && z == 3.0
+}
+
+test "pack and unpack offsets" {
+    assert la_cmirror_pack_offset(0.0, 0.0, 0.0) == 0
+    assert la_cmirror_pack_offset(0.0, 0.0, -1.0) == 0
+    assert la_cmirror_pack_offset(4.01, 0.0, 1.0) == 0
+    assert la_cmirror_pack_offset(0.0, 0.0, 1.0) == (1 << 30) | (125 << 20)
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    la_cmirror_unpack_offset(0, mut x, mut y, mut z)
+    assert x == 0.0 && y == 0.0 && z == 0.0
+    la_cmirror_unpack_offset(1 << 30, mut x, mut y, mut z)
+    assert x == 0.0 && y == 0.0 && z == 0.0
+    la_cmirror_unpack_offset((1 << 30) | (512 << 20) | (512 << 10) | 512, mut x, mut y, mut z)
+    assert x == -4.096 && y == -4.096 && z == -4.096
+}
+
+test "blocker and refresh" {
+    assert !la_cmirror_is_blocker(0x4594B239C3B63D42, 2, 1)
+    assert !la_cmirror_is_blocker(1, 3, 1)
+    assert !la_cmirror_is_blocker(1, 5, 1)
+    assert la_cmirror_is_blocker(1, 2, 1)
+    assert la_cmirror_is_blocker(1, 6, 0)
+    assert !la_cmirror_is_blocker(1, 2, 0)
+    assert la_cmirror_refresh(0, 0.0, 0)
+    assert la_cmirror_refresh(2, 0.0, 0)
+    assert la_cmirror_refresh(1, 0.08, 0)
+    assert la_cmirror_refresh(1, 0.005, 500)
+    assert !la_cmirror_refresh(1, 0.005, 499)
+    assert !la_cmirror_refresh(1, 0.004, 10000)
+}
