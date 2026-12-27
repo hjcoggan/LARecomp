@@ -165,6 +165,12 @@ class InputLayouts {
   using MemoKey = BasicInputLayoutMemoKey<std::span<const uint8_t>>;
   TwoWayDrawMemo<MemoKey, const InputLayout*> memo_;
   MemoStats memo_stats_;
+  // Reuse map entries across longer draw sequences without changing memo replacement.
+  struct RecentLayout {
+    MemoKey key;
+    const InputLayout* layout = nullptr;
+  };
+  std::array<RecentLayout, 64> recent_{};
 };
 
 }  // namespace mcla::gpu

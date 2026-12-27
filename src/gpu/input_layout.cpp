@@ -97,11 +97,17 @@ const InputLayout* InputLayouts::Get(const ShaderStore::Entry& vs, const uint8_t
       return *found;
     }
   }
-  const auto& [stored, layout] = Lookup(vs, decl, decl_count, stream_strides);
-  // Map keys survive rehash and are never erased. Skip the stride suffix.
-  const InputLayoutMemoView stable{stored.vs, {stored.bytes.data(), key.declaration.size()}, strides};
-  memo_.Put(stable, layout.get(), two_way);
-  return layout.get();
+  // Shader keys are hashes. Mix in the declaration length and primary stride
+  // to separate common variants, then verify the entire key on a match.
+  auto& recent = recent_[(vs.key ^ decl_count ^ strides[0]) % recent_.size()];
+  if (!recent.layout || !(recent.key == key)) {
+    const auto& [stored, layout] = Lookup(vs, decl, decl_count, stream_strides);
+    // Map keys survive rehash and are never erased. Skip the stride suffix.
+    recent.key = InputLayoutMemoView{stored.vs, {stored.bytes.data(), key.declaration.size()}, strides};
+    recent.layout = layout.get();
+  }
+  memo_.Put(recent.key, recent.layout, two_way);
+  return recent.layout;
 }
 
 const InputLayouts::LayoutMap::value_type& InputLayouts::Lookup(

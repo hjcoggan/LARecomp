@@ -116,6 +116,8 @@ class ResolveCache {
       std::vector<uint64_t> bits;  // row-major, cells_x per row, 64 per word
       bool complete() const { return covered == cells_x * cells_y; }
     };
+    // Ordinary coverage only grows during an activation. When empty or complete,
+    // covered alone represents the level and bits may be stale.
     std::vector<Coverage> coverage;
     // Reach (only with mcla_gpu_edram_aliasing): per level, the
     // 8x8 cells an inherited resolve wrote and no clean one wrote since --

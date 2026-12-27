@@ -106,7 +106,6 @@ void LightManager::Reset() {
   cars_on_ = false;
   car_frames_.clear();
   have_car_reference_ = false;
-  point_lights_.clear();
   cars_now_ = car_lamps_on_ = car_point_lights_ = 0;
   active_ = false;
   begun_ = false;
@@ -441,25 +440,27 @@ void LightManager::OnPresent() {
 }
 
 // CarLightsSource::Poll assembles car light records from the points the hook noted within the last 100 ms. The manager polls once a frame.
-// The census counts police point lights from MakePointLights. The car light records stay outside the LightFrame; a consumer such as
+// The census counts the police point lights MakePointLights would emit. The car light records stay outside the LightFrame; a consumer such as
 // the deferred pass reads them through Cars and ranks them about the position supplied to SetCarReference.
 void LightManager::PollCars() {
   const larecomp::gpu::car_lights::CarLightsFrame& frame = cars_.Poll(car_frames_, have_car_reference_ ? car_reference_ : nullptr);
   lamp_bodies_read_ = false;
   if (!Checking()) {
-    return;  // Skip census totals and temporary police lights. Consumers read the polled cars directly.
+    return;  // Skip census totals. Consumers read the polled cars directly.
   }
+  namespace cl = larecomp::gpu::car_lights;
   cars_now_ = frame.count;
-  car_lamps_on_ = 0;
-  point_lights_.clear();
+  car_lamps_on_ = car_point_lights_ = 0;
   for (uint32_t i = 0; i < frame.count; ++i) {
-    const larecomp::gpu::car_lights::Car& car = frame.cars[i];
+    const cl::Car& car = frame.cars[i];
     for (uint32_t k = 0; k < car.lamp_count; ++k) {
-      car_lamps_on_ += car.lamps[k].on ? 1u : 0u;
+      const cl::Lamp& lamp = car.lamps[k];
+      car_lamps_on_ += lamp.on ? 1u : 0u;
+      if (lamp.family == cl::Family::kPolice && lamp.on && cl::LookOf(lamp.kind).intensity > 0.0f) {
+        ++car_point_lights_;
+      }
     }
-    larecomp::gpu::car_lights::MakePointLights(car, larecomp::gpu::car_lights::kFamiliesPolice, &point_lights_);
   }
-  car_point_lights_ = uint32_t(point_lights_.size());
 }
 
 const car_lamp_body::Body* LightManager::LampBodies() {

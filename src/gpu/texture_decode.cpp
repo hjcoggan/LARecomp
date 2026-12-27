@@ -806,9 +806,28 @@ inline void SwapCopyRow(uint8_t* dst, const uint8_t* data, uint32_t offset, uint
     std::memcpy(dst, src, bytes);
   } else {
     uint32_t i = 0;
-    if ((offset & 3u) == 0) {
+#if defined(__aarch64__)
+    if constexpr (kSimd) {
+      // Swaps are relative to the storage origin. Peel a partial word so
+      // packed rows can use the same NEON loop as word-aligned rows.
+      if ((offset & 3u) != 0) {
+        if (bytes > UINT32_MAX - offset) {
+          CopyBytes<kMode>(dst, data, offset, bytes);
+          return;
+        }
+        i = std::min(bytes, 4u - (offset & 3u));
+        CopyBytes<kMode>(dst, data, offset, i);
+      }
+    }
+#endif
+    if (((offset + i) & 3u) == 0) {
 #if defined(__aarch64__)
       if constexpr (kSimd) {
+        for (; bytes - i >= 64; i += 64) {
+          for (uint32_t j = 0; j < 64; j += 16) {
+            CopyRun<16, kMode, true>(dst + i + j, src + i + j);
+          }
+        }
         for (; bytes - i >= 16; i += 16) CopyRun<16, kMode, true>(dst + i, src + i);
       }
 #elif MCLA_TEXTURE_DECODE_SSSE3
@@ -820,13 +839,13 @@ inline void SwapCopyRow(uint8_t* dst, const uint8_t* data, uint32_t offset, uint
         }
       }
 #endif
-      for (; i + 8 <= bytes; i += 8) {
+      for (; bytes - i >= 8; i += 8) {
         uint64_t v;
         std::memcpy(&v, src + i, 8);
         v = Swap64<kMode>(v);
         std::memcpy(dst + i, &v, 8);
       }
-      for (; i + 4 <= bytes; i += 4) {
+      for (; bytes - i >= 4; i += 4) {
         uint32_t v;
         std::memcpy(&v, src + i, 4);
         v = Swap32<kMode>(v);

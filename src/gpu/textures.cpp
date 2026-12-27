@@ -1564,9 +1564,13 @@ TextureCache::Replacement* TextureCache::ReplacementFor(uint64_t hash,
       return refuse(std::format("no upload memory for level {} ({} bytes)", level,
                                 pitch * l.rows));
     }
-    for (uint32_t row = 0; row < l.rows; ++row) {
-      std::memcpy(span.cpu + row * pitch, l.data.data() + size_t(row) * l.row_bytes,
-                  l.row_bytes);
+    if (pitch == l.row_bytes) {
+      std::memcpy(span.cpu, l.data.data(), l.data.size());
+    } else {
+      for (uint32_t row = 0; row < l.rows; ++row) {
+        std::memcpy(span.cpu + row * pitch, l.data.data() + size_t(row) * l.row_bytes,
+                    l.row_bytes);
+      }
     }
     r->bytes += l.data.size();
     list->copyTextureRegion(

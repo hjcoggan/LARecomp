@@ -1138,6 +1138,10 @@ bool LocalShadow::RecordMaps(const ResolveRecord& record, const ResolveCache::Su
       view.clip = held.clip;
       continue;
     }
+    const uint32_t cap = banded_ ? light_budget::ShadowDrawCap(view.tile.size) : rules::kMaxDrawsPerView;
+    // When even the unculled list fits, surviving indices are already in final draw order.
+    const bool fits = usable.size() <= cap;
+    uint32_t count = 0;
     candidates.clear();
     // The verdicts are counted for each view, as they always were (the log says "per view, once each").
     verdicts[size_t(rules::Skip::kNotWvp)] += shared_not_wvp;
@@ -1149,6 +1153,14 @@ bool LocalShadow::RecordMaps(const ResolveRecord& record, const ResolveCache::Su
         ++verdicts[size_t(rules::Skip::kOutOfView)];  // another view's, or nobody's
         continue;
       }
+      if (fits) {
+        if (own_car(c)) {
+          ++verdicts[size_t(rules::Skip::kOwnCar)];
+        } else {
+          selected_[count++] = i;
+        }
+        continue;
+      }
       rules::Candidate cand;
       cand.index = i;
       cand.vehicle = c.vehicle;
@@ -1156,7 +1168,10 @@ bool LocalShadow::RecordMaps(const ResolveRecord& record, const ResolveCache::Su
       cand.distance = rules::detail::Distance(c.origin, view.spec.eye);
       candidates.push_back(cand);
     }
-    const uint32_t cap = banded_ ? light_budget::ShadowDrawCap(view.tile.size) : rules::kMaxDrawsPerView;
+    if (fits) {
+      view.keep.assign(selected_.begin(), selected_.begin() + count);
+      continue;
+    }
     const uint32_t kept = rules::SelectForView(candidates.data(), uint32_t(candidates.size()), cap, selected_.data(), verdicts);
     view.keep.assign(kept, 0);
     for (uint32_t k = 0; k < kept; ++k) {

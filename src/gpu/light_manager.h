@@ -229,14 +229,13 @@ class LightManager {
   bool volume_garage_ = false;
   uint64_t list_seq_ = 0;
 
-  // The source polls the hook's table once a frame. car_frames_ holds renderer vehicle data and point_lights_ holds temporary police-light records.
+  // The source polls the hook's table once a frame. car_frames_ holds renderer vehicle data.
   larecomp::gpu::car_lights::CarLightsSource cars_;
   std::array<car_lamp_body::Body, larecomp::gpu::kMaxCars> lamp_bodies_{};
   bool lamp_bodies_read_ = false;
   std::vector<larecomp::gpu::car_lights::FrameIn> car_frames_;
   double car_reference_[3] = {0.0, 0.0, 0.0};  // SetCarReference
   bool have_car_reference_ = false;
-  std::vector<larecomp::gpu::Light> point_lights_;
   uint32_t cars_now_ = 0, car_lamps_on_ = 0, car_point_lights_ = 0;
 
   // LU-4a: the projected headlight block, remade when the frame changes (the lights at BeginLights, the maps at BeginFrame and at the trigger)

@@ -651,7 +651,6 @@ class Scene {
   // Cleared surfaces whose header was made at another pitch/MSAA than the
   // device's RB_SURFACE_INFO, logged once each (the first 16).
   std::unordered_set<uint64_t> clear_other_pitch_logged_;
-  SharedConstants base_shared_{};  // the texture tables on the null textures
 
   // A switch retains both draw blocks until the guest and float pipelines
   // for the requested curve are ready. This state also exists in SDR.
@@ -697,24 +696,25 @@ class Scene {
     bool layout_bound = false;
     plume::RenderFramebuffer* framebuffer = nullptr;
     const plume::RenderPipeline* pipeline = nullptr;
-    std::array<uint64_t, 3> push_addresses{};
-    plume::RenderBufferReference constants[3];
     bool constants_bound = false;
     bool depth_bias_bound = false;
-    DepthBias depth_bias;
     // The stencil reference the list holds (every guest pipeline takes it from the list: stencil_ref.h).
     stencil_ref::Held stencil_reference;
+    bool viewport_bound = false;
+    bool scissor_bound = false;
+    uint32_t vertex_slot_count = 0;  // 0: no vertex buffers set on the list
+    bool index_bound = false;
+
+    std::array<uint64_t, 3> push_addresses{};
+    plume::RenderBufferReference constants[3];
+    DepthBias depth_bias;
     // Rasterizer and input state as last set (reblue's
     // dirtyStates): a draw sets only what differs.
-    bool viewport_bound = false;
     plume::RenderViewport viewport;
-    bool scissor_bound = false;
     plume::RenderRect scissor;
-    uint32_t vertex_slot_count = 0;  // 0: no vertex buffers set on the list
+    plume::RenderIndexBufferView index_view;
     std::array<plume::RenderVertexBufferView, DrawGeometry::kMaxSlots> vertex_views{};
     std::array<plume::RenderInputSlot, DrawGeometry::kMaxSlots> vertex_slots{};
-    bool index_bound = false;
-    plume::RenderIndexBufferView index_view;
   };
   ListState bound_;
 
@@ -943,7 +943,7 @@ class Scene {
     Scale scale;  // the targets' resolution scale the viewport was made for (24.45)
     uint32_t samples = 1;  // and their host samples, for g_AlphaToMask
     ViewportInfo viewport;
-    SharedConstants shared;  // before the texture tables
+    SharedConstants shared{};  // tables stay on the null bindings initialized by Scene
   };
   StateMemo state_memo_;
   PipelineKey pipeline_memo_key_{};

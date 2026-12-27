@@ -732,7 +732,6 @@ bool ResolveCache::ReplayHudMap(const HudMapCopy& copy, uint64_t written,
     // Activate clears the coverage of an aliased product. The texture itself
     // is still the complete image made by the last real radar resolve.
     Product::Coverage& coverage = p.coverage[0];
-    std::fill(coverage.bits.begin(), coverage.bits.end(), ~uint64_t(0));
     coverage.covered = coverage.cells_x * coverage.cells_y;
   }
   hud_map_held_frame_ = frame_;
@@ -1019,7 +1018,6 @@ ResolveCache::Product* ResolveCache::Activate(const TextureKey& key, plume::Rend
   if (!p->active) {
     // A new activation: nothing of it written yet.
     for (Product::Coverage& c : p->coverage) {
-      std::fill(c.bits.begin(), c.bits.end(), 0);
       c.covered = 0;
     }
     // Versioned in time: whatever product covers these bytes with another key
@@ -1927,15 +1925,15 @@ ResolveCache::Summary ResolveCache::Execute(const ResolveRecord& r,
         const uint32_t cx0 = uint32_t(tx0) / 8, cy0 = uint32_t(ty0) / 8;
         const uint32_t cx1 = std::min((uint32_t(tx1) + 7) / 8, c.cells_x);
         const uint32_t cy1 = std::min((uint32_t(ty1) + 7) / 8, c.cells_y);
-        if (!c.complete() && !cx0 && !cy0 && cx1 == c.cells_x && cy1 == c.cells_y) {
-          // A whole level needs no per-row masks or population counts. Leave padding untouched.
+        if (!cx0 && !cy0 && cx1 == c.cells_x && cy1 == c.cells_y) {
           c.covered = c.cells_x * c.cells_y;
-          std::fill_n(c.bits.begin(), c.covered / 64, ~uint64_t(0));
-          if (const uint32_t tail = c.covered % 64) {
-            c.bits.back() |= (uint64_t(1) << tail) - 1;
+        } else if (!c.complete() && cx0 < cx1 && cy0 < cy1) {
+          // Only partial coverage needs a bitmap. Discard stale bits on the first
+          // partial write after activation, even if the previous level was complete.
+          if (!c.covered) {
+            std::fill(c.bits.begin(), c.bits.end(), 0);
           }
-        } else {
-          for (uint32_t cy = cy0; cy < cy1 && cx0 < cx1 && !c.complete(); ++cy) {
+          for (uint32_t cy = cy0; cy < cy1 && !c.complete(); ++cy) {
             // Bits [begin, end) of the row, a word at a time.
             size_t bit = size_t(cy) * c.cells_x + cx0;
             const size_t end = size_t(cy) * c.cells_x + cx1;

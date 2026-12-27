@@ -350,7 +350,7 @@ class ShaderStore {
   std::filesystem::path folder_;  // its folder
   std::unique_ptr<rex::memory::MappedMemory> file_;
   std::unordered_map<uint64_t, Entry> entries_;
-  // Immutable after Attach. Colliding identities still resolve through entries_.
+  // Immutable after Attach. Probe consecutive slots until a match or an empty slot.
   std::vector<const Entry*> entry_index_;
   // Created shaders: the main pack's two spec variants by identity, the variant pack's by (identity, word).
   struct WordKey {

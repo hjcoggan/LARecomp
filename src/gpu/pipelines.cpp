@@ -2302,6 +2302,15 @@ void Pipelines::LogFailure(const PipelineKey& key, ShaderStore::ShaderResult vs_
   }
 }
 
+// Reject a different shader pair before comparing the rest of either recent key.
+static inline bool MatchesRecentPipeline(const PipelineKey& cached, const PipelineKey& key) {
+  constexpr size_t offset = offsetof(PipelineKey, vs_variant);
+  static_assert(offset == sizeof(cached.vs) + sizeof(cached.ps));
+  return cached.vs == key.vs && cached.ps == key.ps &&
+         std::memcmp(reinterpret_cast<const unsigned char*>(&cached) + offset,
+                     reinterpret_cast<const unsigned char*>(&key) + offset, sizeof(key) - offset) == 0;
+}
+
 plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInputs& inputs,
                                       const Deferral* deferral, bool* pending) {
   const cpu_timing::Scope cpu_scope(cpu_timing::Section::kPipelineLookup);
@@ -2334,9 +2343,9 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
       ++draw_memo_profile_.get.hits;
       return *found;
     }
-  } else if (last_pipeline_ && last_pipeline_->first == key) {
+  } else if (last_pipeline_ && MatchesRecentPipeline(last_pipeline_->first, key)) {
     return last_pipeline_->second.get();
-  } else if (previous_pipeline_ && previous_pipeline_->first == key) {
+  } else if (previous_pipeline_ && MatchesRecentPipeline(previous_pipeline_->first, key)) {
     // Alternating draws can reuse both owning entries without hashing or copying keys.
     std::swap(last_pipeline_, previous_pipeline_);
     return last_pipeline_->second.get();

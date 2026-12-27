@@ -105,12 +105,10 @@ struct EdramKey {
   // pass shares the car reflections' depth).
   uint8_t reserved = 0;
   bool operator==(const EdramKey& o) const {
-    return base_tiles == o.base_tiles && pitch == o.pitch && depth == o.depth &&
-           format == o.format && samples == o.samples && reserved == o.reserved;
+    return std::bit_cast<uint64_t>(*this) == std::bit_cast<uint64_t>(o);
   }
 };
-// Compared and hashed field by field (KeyHash), so padding would not matter here; the guard keeps it so if a day a byte hash is
-// used on it (the key is one 8-byte word: key_guard.h).
+// Equality and the lookup cache use all eight bytes, including the layer.
 static_assert(key_guard::kNoPadding<EdramKey>, "EdramKey must have no padding (key_guard.h)");
 static_assert(key_guard::AllMembersSet<EdramKey>(), "every EdramKey member needs a default initializer (key_guard.h)");
 
@@ -514,12 +512,12 @@ class EdramTargets {
   // The target of `key` if it exists (nothing is created).
   Target* Find(const EdramKey& key) {
     Target*& last = last_target_[key.depth != 0];
-    // EdramKey has a unique representation (guarded above), including the layer.
-    if (last && std::bit_cast<uint64_t>(last->key) == std::bit_cast<uint64_t>(key)) return last;
+    if (last && last->key == key) return last;
+    Target*& slot = LookupSlot(key);
+    if (slot && slot->key == key) return last = slot;
     const auto it = targets_.find(key);
     if (it == targets_.end()) return nullptr;
-    last = it->second.get();
-    return last;
+    return last = slot = it->second.get();
   }
   const Target* Find(const EdramKey& key) const {
     const auto it = targets_.find(key);
@@ -862,6 +860,12 @@ class EdramTargets {
   // Separate colour and depth hits survive alternating lookups. Trim and Retarget
   // replace textures in place. Only Shutdown destroys the target records.
   Target* last_target_[2] = {};
+  // Probe only on a last-hit miss. Use high product bits so aligned tile bases
+  // and changes in pitch, samples or layer all affect the slot.
+  std::array<Target*, 64> lookup_cache_{};
+  Target*& LookupSlot(const EdramKey& key) {
+    return lookup_cache_[(std::bit_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ull) >> 58];
+  }
   std::unordered_map<EdramKey, std::unique_ptr<Target>, KeyHash> targets_;
   std::unordered_map<FramebufferKey, std::unique_ptr<plume::RenderFramebuffer>,
                      FramebufferKeyHash>

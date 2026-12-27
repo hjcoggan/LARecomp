@@ -1420,6 +1420,12 @@ bool ResolveMemory::Encode(plume::RenderCommandList* list, const Copy& copy, Fus
   return true;
 }
 
+// Most queued products have a different base. Reject them before calling
+// the out-of-line comparison of the complete texture key.
+static bool SameProduct(const TextureKey& a, const TextureKey& b) {
+  return a.base_page == b.base_page && a == b;
+}
+
 void ResolveMemory::BeforeResolve(plume::RenderCommandList* list, const TextureKey& key,
                                   uint32_t level, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
   const cpu_timing::Scope cpu_scope(cpu_timing::Section::kResolveBefore);
@@ -1429,12 +1435,15 @@ void ResolveMemory::BeforeResolve(plume::RenderCommandList* list, const TextureK
     size_t kept = 0;
     for (size_t i = 0; i < last_batch_.size(); ++i) {
       const Recorded& r = last_batch_[i];
-      if (r.level == level && r.key == key && x0 <= r.x0 && y0 <= r.y0 && x1 >= r.x1 &&
+      if (r.level == level && SameProduct(r.key, key) && x0 <= r.x0 && y0 <= r.y0 && x1 >= r.x1 &&
           y1 >= r.y1) {
         ++stats_.rewritten_next_frame;
         continue;
       }
-      last_batch_[kept++] = r;
+      if (kept != i) {
+        last_batch_[kept] = r;
+      }
+      ++kept;
     }
     last_batch_.resize(kept);
   }
@@ -1442,7 +1451,8 @@ void ResolveMemory::BeforeResolve(plume::RenderCommandList* list, const TextureK
   size_t kept = 0;
   for (size_t i = 0; i < pending_.size(); ++i) {
     const Pending& p = pending_[i];
-    if (p.level == level && p.key == key && x0 < p.x1 && p.x0 < x1 && y0 < p.y1 && p.y0 < y1) {
+    if (p.level == level && SameProduct(p.key, key) && x0 < p.x1 && p.x0 < x1 &&
+        y0 < p.y1 && p.y0 < y1) {
       if (x0 <= p.x0 && y0 <= p.y0 && x1 >= p.x1 && y1 >= p.y1) {
         // Every byte it would write, the new resolve writes again, later.
         if (TraceVinylKey(p.key)) {
@@ -1482,7 +1492,8 @@ void ResolveMemory::BeforeResolve(plume::RenderCommandList* list, const TextureK
                   larecomp::vinyl_trace::NowMs(), key.Describe(), level, x0, y0, x1, y1);
     }
     const size_t needed = Choose([&](const Pending& p) {
-      return p.level == level && p.key == key && x0 < p.x1 && p.x0 < x1 && y0 < p.y1 && p.y0 < y1;
+      return p.level == level && SameProduct(p.key, key) && x0 < p.x1 && p.x0 < x1 &&
+             y0 < p.y1 && p.y0 < y1;
     });
     Record(list, FlushReason::kResolveOverlap, needed, delay_ == 0);
   }
@@ -1490,7 +1501,7 @@ void ResolveMemory::BeforeResolve(plume::RenderCommandList* list, const TextureK
 
 bool ResolveMemory::Waiting(const TextureKey& key) const {
   for (const Pending& p : pending_) {
-    if (p.key == key) {
+    if (SameProduct(p.key, key)) {
       return true;
     }
   }

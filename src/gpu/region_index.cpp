@@ -135,7 +135,7 @@ void RegionIndex::TreeInsert(uint32_t start, uint32_t end_inc, Id id) {
     height_ = 1;
     return;
   }
-  const InsertResult res = InsertNode(root_, height_, start, end_inc, id);
+  const InsertResult res = InsertNode(root_, height_, start, end_inc, id, 0);
   if (res.split) {
     const uint32_t new_root_idx = AllocInternal();
     InternalNode& new_root = internals_[new_root_idx];
@@ -170,13 +170,20 @@ uint32_t RegionIndex::ChildPosition(const InternalNode& node, uint32_t start, Id
 }
 
 RegionIndex::InsertResult RegionIndex::InsertNode(uint32_t node_idx, uint32_t height,
-                                                  uint32_t start, uint32_t end_inc, Id id) {
+                                                  uint32_t start, uint32_t end_inc, Id id,
+                                                  uint32_t old_max_end) {
   InsertResult res;
   if (height == 1) {
     LeafNode& leaf = leaves_[node_idx];
     uint32_t pos = 0;
-    while (pos < leaf.count && KeyLess(leaf.start[pos], leaf.id[pos], start, id)) {
-      ++pos;
+    uint32_t hi = leaf.count;
+    while (pos < hi) {
+      const uint32_t mid = (pos + hi) / 2;
+      if (KeyLess(leaf.start[mid], leaf.id[mid], start, id)) {
+        pos = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
     if (leaf.count < kBranch) {
       for (uint32_t i = leaf.count; i > pos; --i) {
@@ -188,7 +195,9 @@ RegionIndex::InsertResult RegionIndex::InsertNode(uint32_t node_idx, uint32_t he
       leaf.end_inc[pos] = end_inc;
       leaf.id[pos] = id;
       ++leaf.count;
-      res.left_summary = SummarizeLeaf(node_idx);
+      // Only the inserted interval can raise an unsplit node's maximum.
+      // The root has no cached maximum and its unsplit summary is unused.
+      res.left_summary = {leaf.start[0], leaf.id[0], std::max(old_max_end, end_inc)};
       return res;
     }
     // Split full leaf (kBranch + 1 entries -> kMinBranch + 1 left, kMinBranch right).
@@ -236,14 +245,15 @@ RegionIndex::InsertResult RegionIndex::InsertNode(uint32_t node_idx, uint32_t he
   const uint32_t child_pos = ChildPosition(internals_[node_idx], start, id);
   const uint32_t child_idx = internals_[node_idx].child[child_pos];
 
-  const InsertResult sub = InsertNode(child_idx, height - 1, start, end_inc, id);
+  const InsertResult sub = InsertNode(child_idx, height - 1, start, end_inc, id,
+                                      internals_[node_idx].max_end[child_pos]);
   // Re-fetch node reference after potential vector reallocation inside InsertNode.
   if (!sub.split) {
     InternalNode& node = internals_[node_idx];
     node.min_start[child_pos] = sub.left_summary.min_start;
     node.min_id[child_pos] = sub.left_summary.min_id;
     node.max_end[child_pos] = sub.left_summary.max_end;
-    res.left_summary = SummarizeInternal(node_idx);
+    res.left_summary = {node.min_start[0], node.min_id[0], std::max(old_max_end, end_inc)};
     return res;
   }
 
@@ -264,7 +274,7 @@ RegionIndex::InsertResult RegionIndex::InsertNode(uint32_t node_idx, uint32_t he
     cur.max_end[insert_pos] = sub.right_summary.max_end;
     cur.child[insert_pos] = sub.right_node;
     ++cur.count;
-    res.left_summary = SummarizeInternal(node_idx);
+    res.left_summary = {cur.min_start[0], cur.min_id[0], std::max(old_max_end, end_inc)};
     return res;
   }
 
@@ -319,8 +329,7 @@ void RegionIndex::TreeRemove(uint32_t start, Id id) {
   if (height_ == 0) {
     return;
   }
-  ChildSummary summary;
-  RemoveNode(root_, height_, start, id, &summary);
+  RemoveNode(root_, height_, start, id, nullptr);
   if (height_ == 1) {
     if (leaves_[root_].count == 0) {
       FreeLeaf(root_);
@@ -510,11 +519,15 @@ bool RegionIndex::RemoveNode(uint32_t node_idx, uint32_t height, uint32_t start,
           leaf.id[j - 1] = leaf.id[j];
         }
         --leaf.count;
-        *out_summary = SummarizeLeaf(node_idx);
+        if (out_summary && leaf.count >= kMinBranch) {
+          *out_summary = SummarizeLeaf(node_idx);
+        }
         return leaf.count < kMinBranch;
       }
     }
-    *out_summary = SummarizeLeaf(node_idx);
+    if (out_summary) {
+      *out_summary = SummarizeLeaf(node_idx);
+    }
     return false;
   }
 
@@ -523,13 +536,17 @@ bool RegionIndex::RemoveNode(uint32_t node_idx, uint32_t height, uint32_t start,
   ChildSummary child_summary;
   const bool underflow =
       RemoveNode(node.child[child_pos], height - 1, start, id, &child_summary);
-  node.min_start[child_pos] = child_summary.min_start;
-  node.min_id[child_pos] = child_summary.min_id;
-  node.max_end[child_pos] = child_summary.max_end;
+  // Borrow and merge both rebuild the affected child summaries.
   if (underflow) {
     FixUnderflow(node, child_pos, height - 1);
+  } else {
+    node.min_start[child_pos] = child_summary.min_start;
+    node.min_id[child_pos] = child_summary.min_id;
+    node.max_end[child_pos] = child_summary.max_end;
   }
-  *out_summary = SummarizeInternal(node_idx);
+  if (out_summary && node.count >= kMinBranch) {
+    *out_summary = SummarizeInternal(node_idx);
+  }
   return node.count < kMinBranch;
 }
 

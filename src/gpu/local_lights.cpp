@@ -14,6 +14,7 @@
 #include <cstring>
 #include <format>
 #include <string>
+#include <type_traits>
 
 #include "settings/larecomp_settings.h"
 #include <rex/logging/log_category.h>
@@ -682,14 +683,24 @@ bool LocalLights::OnResolve(const ResolveRecord& record, const ResolveCache::Sum
     // PartitionOrder preserves order on each side. Only move lights if an outside light
     // came from beyond the split, meaning a paired light preceded it.
     if (outside != 0 && order[outside - 1] >= outside) {
-      ll::Selection moved = selection;
-      std::array<ll::PixelRect, ll::kMaxPassLights> moved_rects = rects;
-      for (uint32_t slot = 0; slot < selection.count; ++slot) {
-        moved.lights[slot] = selection.lights[order[slot]];
-        moved_rects[slot] = rects[order[slot]];
+      // Only the span from the first paired light through the last outside light changes.
+      // Save its paired lights before compacting the outside lights toward the front.
+      using Light = larecomp::gpu::Light;
+      static_assert(std::is_trivially_copyable_v<Light>);
+      alignas(Light) unsigned char paired[ll::kMaxPassLights * sizeof(Light)];
+      std::array<ll::PixelRect, ll::kMaxPassLights> paired_rects;
+      const uint32_t first = order[outside];
+      const uint32_t end = order[outside - 1] + 1;
+      for (uint32_t slot = outside; slot < end; ++slot) {
+        std::memcpy(paired + slot * sizeof(Light), &selection.lights[order[slot]], sizeof(Light));
+        paired_rects[slot] = rects[order[slot]];
       }
-      selection = moved;
-      rects = moved_rects;
+      for (uint32_t slot = first; slot < outside; ++slot) {
+        selection.lights[slot] = selection.lights[order[slot]];
+        rects[slot] = rects[order[slot]];
+      }
+      std::memcpy(&selection.lights[outside], paired + outside * sizeof(Light), (end - outside) * sizeof(Light));
+      std::copy_n(paired_rects.begin() + outside, end - outside, rects.begin() + outside);
     }
   }
   const bool lamp_table = ll::LampTableNeeded(selection, in.lamp_shadow);

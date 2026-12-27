@@ -280,10 +280,12 @@ class GeometryCache {
     uint64_t key = 0;
     RegionIndex::Id id = RegionIndex::kNone;
   };
+  // Keep cycling vertex and index ranges from repeatedly displacing each other.
+  static constexpr unsigned kRecentBits = 10;
   RecentRegion& Recent(uint64_t key) {
-    return recent_regions_[(key * 0x9E3779B97F4A7C15ull) >> 58];
+    return recent_regions_[(key * 0x9E3779B97F4A7C15ull) >> (64 - kRecentBits)];
   }
-  std::array<RecentRegion, 64> recent_regions_{};
+  std::array<RecentRegion, 1u << kRecentBits> recent_regions_{};
   RegionIndex index_;
   std::vector<Region> regions_;
   std::array<Generated, kPrimitiveConversionCount> generated_{};

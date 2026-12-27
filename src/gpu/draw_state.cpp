@@ -3,6 +3,9 @@
 #include "draw_state.h"
 
 #include <bit>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace mcla::gpu {
 
@@ -138,14 +141,29 @@ XenosState DecodeRecord(const DrawRecord& __restrict r) {
   s.scissor_br = DeviceDword<kDevEffectiveScissorBr>(r);
 
   static_assert(sizeof(XenosState::bool_words) == 8 * sizeof(uint32_t));
-  s.bool_words[0] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 0>(r);
-  s.bool_words[1] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 1>(r);
-  s.bool_words[2] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 2>(r);
-  s.bool_words[3] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 3>(r);
-  s.bool_words[4] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 4>(r);
-  s.bool_words[5] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 5>(r);
-  s.bool_words[6] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 6>(r);
-  s.bool_words[7] = Reg<Index(xe::Register::SHADER_CONSTANT_BOOL_000_031) + 7>(r);
+  // Keep both vectors aligned to the register block. Otherwise Clang groups
+  // the first word with the scissor and blend stores and leaves a scalar tail.
+  constexpr auto first = Index(xe::Register::SHADER_CONSTANT_BOOL_000_031);
+  constexpr auto offset = guest::RegisterDeviceOffset(first);
+  static_assert(offset >= guest::kRegisterWindowBegin &&
+                offset + sizeof(s.bool_words) <=
+                    guest::kRegisterWindowBegin + guest::kRegisterWindowBytes);
+  static_assert([] {
+    for (uint32_t i = 1; i < 8; ++i) {
+      if (guest::RegisterDeviceOffset(first + i) != offset + 4 * i) return false;
+    }
+    return true;
+  }());
+  const auto* words = r.registers + (offset - guest::kRegisterWindowBegin);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  for (uint32_t i = 0; i < 8; i += 4) {
+    auto bytes = vld1q_u8(words + 4 * i);
+    if constexpr (std::endian::native == std::endian::little) bytes = vrev32q_u8(bytes);
+    vst1q_u8(reinterpret_cast<uint8_t*>(s.bool_words + i), bytes);
+  }
+#else
+  for (uint32_t i = 0; i < 8; ++i) s.bool_words[i] = ReadWord(words + 4 * i);
+#endif
   return s;
 }
 

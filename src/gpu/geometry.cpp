@@ -50,6 +50,44 @@ constexpr uint32_t kEndian16in32 = 3;
 inline uint32_t Bswap32(uint32_t v) { return __builtin_bswap32(v); }
 inline uint16_t Bswap16(uint16_t v) { return __builtin_bswap16(v); }
 
+// Guest memory and conversion scratch are disjoint. Reduce while swapping so
+// the common index formats don't need a second pass over scratch.
+template <typename T>
+uint32_t SwapAndMax(uint8_t* __restrict dst, const uint8_t* __restrict src, uint32_t count) {
+  T maximum = 0;
+  uint32_t i = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+  constexpr uint32_t lanes = 16 / sizeof(T);
+  uint16x8_t max16 = vdupq_n_u16(0);
+  uint32x4_t max32 = vdupq_n_u32(0);
+  for (; i < (count & ~(lanes - 1)); i += lanes) {
+    const uint8x16_t bytes = vld1q_u8(src + size_t(i) * sizeof(T));
+    uint8x16_t swapped;
+    if constexpr (sizeof(T) == 2) {
+      swapped = vrev16q_u8(bytes);
+      max16 = vmaxq_u16(max16, vreinterpretq_u16_u8(swapped));
+    } else {
+      swapped = vrev32q_u8(bytes);
+      max32 = vmaxq_u32(max32, vreinterpretq_u32_u8(swapped));
+    }
+    vst1q_u8(dst + size_t(i) * sizeof(T), swapped);
+  }
+  maximum = sizeof(T) == 2 ? vmaxvq_u16(max16) : vmaxvq_u32(max32);
+#endif
+  for (; i < count; ++i) {
+    T v;
+    std::memcpy(&v, src + size_t(i) * sizeof(T), sizeof(T));
+    if constexpr (sizeof(T) == 2) {
+      v = Bswap16(v);
+    } else {
+      v = Bswap32(v);
+    }
+    std::memcpy(dst + size_t(i) * sizeof(T), &v, sizeof(T));
+    maximum = std::max(maximum, v);
+  }
+  return maximum;
+}
+
 // The Xenos endian swap of raw bytes; `length` is a multiple of the unit.
 void ApplyEndian(uint8_t* dst, const uint8_t* src, uint32_t length, uint32_t endian) {
   switch (endian) {
@@ -173,23 +211,40 @@ void SwapVertices(const StreamPlan& plan, const uint8_t* src, uint32_t length, u
 #if defined(__ARM_NEON)
   // Reuse one shuffle per 16 bytes across a batch of mixed-width vertices.
   // A lone halfword can shift subsequent swaps across a vector boundary.
-  if (vertices >= 8 && stride % 16 == 0 && stride <= 64) {
-    uint8_t shuffle[64];
+  if (vertices >= 8 && stride % 4 == 0 && stride <= 64) {
+    // Repeat the vertex layout until the next vertex starts on a vector boundary.
+    const uint32_t batch = stride % 16 == 0 ? 1 : (stride % 8 == 0 ? 2 : 4);
+    const uint32_t bytes = batch * stride;
+    uint8_t shuffle[4 * 64];
+    uint32_t vertex_start = 0;
     uint32_t p = 0;
-    while (p < stride) {
-      const uint32_t width = unit[p] == 2 ? 2 : 4;
-      if (p % 16 + width > 16) break;
+    while (p < bytes) {
+      if (p == vertex_start + stride) vertex_start = p;
+      const uint32_t width = unit[p - vertex_start] == 2 ? 2 : 4;
+      if (p % 16 + width > 16 || p + width > vertex_start + stride) break;
       for (uint32_t b = 0; b < width; ++b) {
         shuffle[p + b] = uint8_t(p % 16 + width - 1 - b);
       }
       p += width;
     }
-    if (p == stride) {
-      for (; v < vertices; ++v) {
-        for (uint32_t offset = 0; offset < stride; offset += 16) {
-          const size_t pos = size_t(v) * stride + offset;
-          vst1q_u8(dst + pos, vqtbl1q_u8(vld1q_u8(src + pos), vld1q_u8(shuffle + offset)));
+    if (p == bytes) {
+      v = vertices & ~(batch - 1);
+      const size_t end = size_t(v) * stride;
+      // Constant batch sizes let Clang keep the shuffle masks in registers.
+      auto convert = [&](uint32_t step) __attribute__((always_inline)) {
+        for (size_t base = 0; base < end; base += step) {
+          for (uint32_t offset = 0; offset < step; offset += 16) {
+            const size_t pos = base + offset;
+            vst1q_u8(dst + pos, vqtbl1q_u8(vld1q_u8(src + pos), vld1q_u8(shuffle + offset)));
+          }
         }
+      };
+      switch (bytes) {
+        case 16: convert(16); break;
+        case 32: convert(32); break;
+        case 48: convert(48); break;
+        case 64: convert(64); break;
+        default: convert(bytes); break;
       }
     }
   }
@@ -457,21 +512,29 @@ void GeometryCache::Convert(const Interpretation& how, const uint8_t* src, uint3
       const uint32_t first = std::max(previous, whole - 2);
       std::memset(tmp + first, 0, whole - first);
     }
-    ApplyEndian(tmp, src, whole, how.endian);
-    std::memcpy(tmp + whole, src + whole, length - whole);
     uint32_t max_index = 0;
-    if (how.index32) {
-      for (uint32_t i = 0; i < whole; i += 4) {
-        uint32_t v;
-        std::memcpy(&v, tmp + i, 4);
-        max_index = std::max(max_index, v);
-      }
+    if (!how.index32 && how.endian == kEndian8in16) {
+      max_index = SwapAndMax<uint16_t>(tmp, src, whole / 2);
+    } else if (how.index32 && how.endian == kEndian8in32) {
+      max_index = SwapAndMax<uint32_t>(tmp, src, whole / 4);
     } else {
-      for (uint32_t i = 0; i < whole; i += 2) {
-        uint16_t v;
-        std::memcpy(&v, tmp + i, 2);
-        max_index = std::max<uint32_t>(max_index, v);
+      ApplyEndian(tmp, src, whole, how.endian);
+      if (how.index32) {
+        for (uint32_t i = 0; i < whole; i += 4) {
+          uint32_t v;
+          std::memcpy(&v, tmp + i, 4);
+          max_index = std::max(max_index, v);
+        }
+      } else {
+        for (uint32_t i = 0; i < whole; i += 2) {
+          uint16_t v;
+          std::memcpy(&v, tmp + i, 2);
+          max_index = std::max<uint32_t>(max_index, v);
+        }
       }
+    }
+    if (whole != length) {
+      std::memcpy(tmp + whole, src + whole, length - whole);
     }
     view.max_index = max_index;
     view.has_ffff = !how.index32 && max_index == 0xFFFFu;

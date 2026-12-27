@@ -663,18 +663,20 @@ void Scene::Initialize(UploadRing& upload, Pipelines& pipelines, Samplers& sampl
   resolve_ = &resolve;
   layout_ = &layout;
   heap_ = &heap;
-  base_shared_ = SharedConstants{};
+  auto& base = state_memo_.shared;
+  base = SharedConstants{};
+  state_memo_.constants_valid = false;
   tone_switch_ = {};
   for (uint32_t i = 0; i < kFetchSlotCount; ++i) {
-    base_shared_.texture_2d[i] = kNullTexture2DSlot;
-    base_shared_.texture_3d[i] = kNullTexture3DSlot;
-    base_shared_.texture_cube[i] = kNullTextureCubeSlot;
-    base_shared_.sampler[i] = kSamplerLinearWrap;
+    base.texture_2d[i] = kNullTexture2DSlot;
+    base.texture_3d[i] = kNullTexture3DSlot;
+    base.texture_cube[i] = kNullTextureCubeSlot;
+    base.sampler[i] = kSamplerLinearWrap;
   }
   // Host targets at the guest's size for now: the pixel position in guest
   // pixels is the host's (contract v7, set per target).
-  base_shared_.inv_resolution_scale[0] = 1.0f;
-  base_shared_.inv_resolution_scale[1] = 1.0f;
+  base.inv_resolution_scale[0] = 1.0f;
+  base.inv_resolution_scale[1] = 1.0f;
   // The vector bank swap against the scalar one, once.
   VerifySwapBankToHost();
   cycles::Measure();  // the base of the first window's counter rate
@@ -847,7 +849,17 @@ void Scene::ListState::BindVertexBuffers(plume::RenderCommandList* list, const D
 }
 
 void Scene::ResetListState() {
-  bound_ = ListState{};
+  // Payloads are read only behind their validity flags or within vertex_slot_count.
+  bound_.layout_bound = false;
+  bound_.framebuffer = nullptr;
+  bound_.pipeline = nullptr;
+  bound_.constants_bound = false;
+  bound_.depth_bias_bound = false;
+  bound_.stencil_reference = {};
+  bound_.viewport_bound = false;
+  bound_.scissor_bound = false;
+  bound_.vertex_slot_count = 0;
+  bound_.index_bound = false;
 }
 
 void Scene::BeginFrame(plume::RenderCommandList* list, uint32_t slot) {
@@ -2363,16 +2375,15 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
 
   // Viewport and constants.
   const bool ps_writes_depth = d.ps && (d.ps->ps_outputs & ShaderStore::kOutputDepth) != 0;
-  SharedConstants shared;
   uint32_t issues = 0;
   if (state_same && memo.constants_valid && memo.ps_writes_depth == ps_writes_depth &&
       memo.scale == scale && memo.samples == host_samples) {
     d.viewport = memo.viewport;
-    shared = memo.shared;
   } else {
     // At the scale of the draw's targets (DrawScale above).
     d.viewport = ComputeViewport(s, ps_writes_depth, scale);
-    shared = base_shared_;
+    // Fill only the state fields. The four null tables never change in the memo.
+    auto& shared = memo.shared;
     issues = FillSharedConstants(s, d.viewport, host_samples, shared);
     // The pixel position a pixel shader receives, in guest pixels (v7).
     shared.inv_resolution_scale[0] = 1.0f / scale.value();
@@ -2382,8 +2393,13 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
     memo.scale = scale;
     memo.samples = host_samples;
     memo.viewport = d.viewport;
-    memo.shared = shared;
   }
+  SharedConstants shared;
+#if defined(__clang__) && defined(__aarch64__)
+  __builtin_memcpy_inline(&shared, &memo.shared, sizeof(shared));
+#else
+  shared = memo.shared;
+#endif
   // A large guest depth offset moves the near end of the draw's depth range (depth_offset_rules.h). After the memo: it is the draw's, not the viewport's.
   // A shader that writes its depth never had the offset (a depth bias moves the interpolated depth alone), and the range would clamp what it writes.
   d.world_min_depth = d.viewport.viewport.minDepth;
@@ -3295,8 +3311,24 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
     if (!span) {
       return false;
     }
+#if defined(__clang__) && defined(__aarch64__)
+    // Fan each chunk out to both destinations while it is still in registers.
+    // Earlier draws retain their entire span, even when only one slot changed.
+    const auto* src = reinterpret_cast<const unsigned char*>(&shared);
+    auto* cached = reinterpret_cast<unsigned char*>(&last_shared_);
+    constexpr size_t bulk = sizeof(shared) / 64 * 64;
+    for (size_t i = 0; i < bulk; i += 64) {
+      unsigned char chunk[64];
+      __builtin_memcpy_inline(chunk, src + i, 64);
+      __builtin_memcpy_inline(span.cpu + i, chunk, 64);
+      __builtin_memcpy_inline(cached + i, chunk, 64);
+    }
+    __builtin_memcpy_inline(span.cpu + bulk, src + bulk, sizeof(shared) - bulk);
+    __builtin_memcpy_inline(cached + bulk, src + bulk, sizeof(shared) - bulk);
+#else
     std::memcpy(span.cpu, &shared, sizeof(shared));
     last_shared_ = shared;
+#endif
     last_shared_span_ = span;
     ++window_.shared_uploads;
     window_.upload_bytes += sizeof(SharedConstants);

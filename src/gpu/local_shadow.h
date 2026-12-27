@@ -366,7 +366,7 @@ class LocalShadow final : public ShadowProvider {
   bool pause_casters_ = false;
   bool trigger_last_frame_ = false;
   std::vector<Caster> casters_;
-  // Selection scratch reused across views and frames. Only the prefix returned by SelectForView is read.
+  // Draw-order caster indices double as SelectForView scratch when a view exceeds its budget.
   std::vector<local_shadow::Candidate> candidates_;
   std::vector<uint32_t> selected_;
   std::vector<float> banks_;            // host order, 1024 floats (a register bank) per distinct bank version

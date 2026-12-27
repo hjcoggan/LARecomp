@@ -449,6 +449,7 @@ void EdramTargets::Shutdown() {
   // their slots back.
   framebuffers_.clear();
   last_target_[0] = last_target_[1] = nullptr;
+  lookup_cache_.fill(nullptr);
   targets_.clear();
   failed_.clear();
   ++change_serial_;
@@ -1069,7 +1070,7 @@ EdramTargets::Target* EdramTargets::Get(const EdramKey& key, uint32_t height, Sc
     }
     AssignOwner(*target);
     found = targets_.emplace(key, std::move(target)).first->second.get();
-    last_target_[key.depth != 0] = found;
+    last_target_[key.depth != 0] = LookupSlot(key) = found;
     if (larecomp::vinyl_trace::Enabled() && (key.pitch == 1040 || key.pitch == 1024)) {
       const Target& made = *found;
       REXLOG_INFO("[vinyl-gpu] f={} gf={} t={} edram-create {} pitch={} fmt={} wanted={} "

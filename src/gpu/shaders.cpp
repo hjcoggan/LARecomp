@@ -212,11 +212,16 @@ bool ShaderStore::Attach(const std::filesystem::path& folder) {
     path_.clear();
     return false;
   }
-  // FNV identities are already hashed. Keep the common lookup to a mask and a key check.
+  // FNV identities are already hashed. Linear probing at <= 25% load keeps an empty terminator.
   // Map nodes stay put until Shutdown, and attached_ publishes both tables together.
   entry_index_.assign(std::bit_ceil(entries_.size() * 4), nullptr);
+  const size_t mask = entry_index_.size() - 1;
   for (const auto& [key, entry] : entries_) {
-    entry_index_[key & (entry_index_.size() - 1)] = &entry;
+    size_t slot = key & mask;
+    while (entry_index_[slot]) {
+      slot = (slot + 1) & mask;
+    }
+    entry_index_[slot] = &entry;
   }
   folder_ = folder;
   // The exact size and hash name the build of the pack a log was made with.
@@ -331,12 +336,15 @@ const ShaderStore::Entry* ShaderStore::Find(uint64_t identity) const {
     pending_lookups_.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
   }
-  const Entry* entry = entry_index_[identity & (entry_index_.size() - 1)];
-  if (!entry || entry->key == identity) {
-    return entry;
+  const size_t mask = entry_index_.size() - 1;
+  size_t slot = identity & mask;
+  while (const Entry* entry = entry_index_[slot]) {
+    if (entry->key == identity) {
+      return entry;
+    }
+    slot = (slot + 1) & mask;
   }
-  const auto it = entries_.find(identity);
-  return it == entries_.end() ? nullptr : &it->second;
+  return nullptr;
 }
 
 void ShaderStore::GetVertexElements(const Entry& entry, std::vector<VertexElement>& out) const {

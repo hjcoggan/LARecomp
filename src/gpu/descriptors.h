@@ -106,7 +106,7 @@ class BindlessHeap {
 
   uint32_t textures_in_use() const {
     return kBindlessTextureCount - kFirstAllocatableTextureSlot -
-           static_cast<uint32_t>(free_texture_slots_.size());
+           free_texture_count_;
   }
 
  private:
@@ -127,7 +127,9 @@ class BindlessHeap {
   std::unique_ptr<plume::RenderTextureView> null_views_[kFirstAllocatableTextureSlot];
   std::unique_ptr<plume::RenderSampler> fixed_samplers_[kFixedSamplerCount];
   static_assert(kBindlessTextureCount - 1 <= UINT16_MAX);
-  std::vector<uint16_t> free_texture_slots_;  // Only valid indices, never kInvalidBindlessSlot.
+  // Each successful release returns one previously popped slot after retirement.
+  std::unique_ptr<uint16_t[]> free_texture_slots_;
+  uint32_t free_texture_count_ = 0;
   std::vector<uint8_t> slot_in_use_;          // per slot; catches a double release
   bool nulls_need_barrier_ = false;
   bool reported_full_ = false;

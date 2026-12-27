@@ -67,11 +67,14 @@ bool BindlessHeap::Initialize(Device& device, FrameRing& frames) {
   // Every allocatable slot starts as the 2D null, so an index that was never
   // written reads zeros like a released one does, instead of whatever the
   // heap memory held.
-  free_texture_slots_.clear();
-  free_texture_slots_.reserve(kBindlessTextureCount - kFirstAllocatableTextureSlot);
+  free_texture_count_ = 0;
+  if (!free_texture_slots_) {
+    free_texture_slots_ = std::make_unique_for_overwrite<uint16_t[]>(
+        kBindlessTextureCount - kFirstAllocatableTextureSlot);
+  }
   for (uint32_t slot = kBindlessTextureCount; slot-- > kFirstAllocatableTextureSlot;) {
     WriteNull(slot, TextureDimension::k2D);
-    free_texture_slots_.push_back(static_cast<uint16_t>(slot));
+    free_texture_slots_[free_texture_count_++] = static_cast<uint16_t>(slot);
   }
   slot_in_use_.assign(kBindlessTextureCount, 0);
   for (uint32_t slot = 0; slot < kFirstAllocatableTextureSlot; ++slot) {
@@ -96,7 +99,7 @@ void BindlessHeap::Shutdown() {
     null_views_[i].reset();
     null_textures_[i].reset();
   }
-  free_texture_slots_.clear();
+  free_texture_count_ = 0;
   slot_in_use_.clear();
   nulls_need_barrier_ = false;
   device_ = nullptr;
@@ -261,7 +264,7 @@ uint32_t BindlessHeap::AllocateTexture(const plume::RenderTexture& texture,
   if (!texture_set_) {
     return kInvalidBindlessSlot;
   }
-  if (free_texture_slots_.empty()) {
+  if (free_texture_count_ == 0) {
     if (!reported_full_) {
       reported_full_ = true;
       REXLOG_ERROR("[gpu] bindless heap full: all {} texture slots are in use; the texture is "
@@ -270,8 +273,7 @@ uint32_t BindlessHeap::AllocateTexture(const plume::RenderTexture& texture,
     }
     return kInvalidBindlessSlot;
   }
-  const uint32_t slot = free_texture_slots_.back();
-  free_texture_slots_.pop_back();
+  const uint32_t slot = free_texture_slots_[--free_texture_count_];
   slot_in_use_[slot] = 1;
   texture_set_->setTexture(slot, &texture, plume::RenderTextureLayout::SHADER_READ, &view);
   return slot;
@@ -309,7 +311,7 @@ void BindlessHeap::ReleaseTexture(uint32_t slot, TextureDimension dimension) {
   slot_in_use_[slot] = 0;
   frames_->RetireAction([this, slot, dimension] {
     WriteNull(slot, dimension);
-    free_texture_slots_.push_back(static_cast<uint16_t>(slot));
+    free_texture_slots_[free_texture_count_++] = static_cast<uint16_t>(slot);
     reported_full_ = false;
   });
 }

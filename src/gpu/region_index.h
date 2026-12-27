@@ -241,7 +241,7 @@ class RegionIndex {
   ChildSummary SummarizeInternal(uint32_t idx) const;
   void TreeInsert(uint32_t start, uint32_t end_inc, Id id);
   InsertResult InsertNode(uint32_t node_idx, uint32_t height, uint32_t start, uint32_t end_inc,
-                          Id id);
+                          Id id, uint32_t old_max_end);
   void TreeRemove(uint32_t start, Id id);
   bool RemoveNode(uint32_t node_idx, uint32_t height, uint32_t start, Id id,
                   ChildSummary* out_summary);

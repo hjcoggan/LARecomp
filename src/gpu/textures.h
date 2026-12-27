@@ -475,10 +475,14 @@ class TextureCache {
   // so the layout is not computed again.
   Entry* FindEntry(const TextureKey& key);
   // Cache identity only. Bind and peek still check the entry's current state.
-  std::array<Entry*, 64> recent_entries_{};
+  static constexpr unsigned kRecentBits = 11;  // 16 KiB of pointers on 64-bit hosts.
+  std::array<Entry*, 1u << kRecentBits> recent_entries_{};
   Entry*& RecentEntry(const TextureKey& key) {
     const uint32_t page = key.base_page ? key.base_page : key.mip_page;
-    return recent_entries_[(page * 0x9E3779B9u) >> 26];
+    // Different views of the same guest page can alternate within a draw.
+    const uint32_t view = key.width | (uint32_t(key.format) << 16);
+    const uint32_t hash = page * 0x9E3779B9u + view * 0x85EBCA6Bu;
+    return recent_entries_[hash >> (32 - kRecentBits)];
   }
 
   Entry* Create(const TextureKey& key, const TextureFetch& fetch, std::string* why,
