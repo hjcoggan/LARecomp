@@ -6,6 +6,10 @@
 #include <limits>
 #include <memory>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 // The image loader is vendored here rather than borrowed from the SDK, which
 // exposes one built with STBI_ONLY_PNG for decoding icons. A mod's textures are
 // whatever the exporter felt like writing -- a single character arrives as a mix
@@ -319,10 +323,107 @@ void Unpack565(uint16_t value, int out[3]) {
     out[2] = (b << 3) | (b >> 2);
 }
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+// Exact multiply-shift dividers matching blood/dxt_decode.blood.
+constexpr uint32_t Div3(uint32_t x) { return (x * 683u) >> 11; }
+constexpr uint32_t Div7(uint32_t x) { return (x * 2341u) >> 14; }
+#endif
+
 // Colour half of a BC1/BC3 block: the endpoints are the corners of the block's
 // RGB bounding box, pulled in slightly because the two interpolated colours sit
 // a third of the way in and a box that hugs the extremes wastes them.
 void CompressColour(const uint8_t block[64], uint8_t out[8]) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16x4_t px = vld4q_u8(block);
+    const uint8x16_t r = px.val[0], g = px.val[1], b = px.val[2];
+    int lr = vminvq_u8(r), hr = vmaxvq_u8(r);
+    int lg = vminvq_u8(g), hg = vmaxvq_u8(g);
+    int lb = vminvq_u8(b), hb = vmaxvq_u8(b);
+    const int ir = (hr - lr) >> 4, ig = (hg - lg) >> 4, ib = (hb - lb) >> 4;
+    lr = std::min(255, lr + ir);
+    hr = std::max(0, hr - ir);
+    lg = std::min(255, lg + ig);
+    hg = std::max(0, hg - ig);
+    lb = std::min(255, lb + ib);
+    hb = std::max(0, hb - ib);
+
+    uint16_t c0 = Pack565(hr, hg, hb);
+    uint16_t c1 = Pack565(lr, lg, lb);
+    if (c0 < c1) std::swap(c0, c1);
+
+    int p0[3], p1[3];
+    Unpack565(c0, p0);
+    Unpack565(c1, p1);
+    const uint8_t pr[4] = {
+        static_cast<uint8_t>(p0[0]),
+        static_cast<uint8_t>(p1[0]),
+        static_cast<uint8_t>(Div3(static_cast<uint32_t>(2 * p0[0] + p1[0]))),
+        static_cast<uint8_t>(Div3(static_cast<uint32_t>(p0[0] + 2 * p1[0]))),
+    };
+    const uint8_t pg[4] = {
+        static_cast<uint8_t>(p0[1]),
+        static_cast<uint8_t>(p1[1]),
+        static_cast<uint8_t>(Div3(static_cast<uint32_t>(2 * p0[1] + p1[1]))),
+        static_cast<uint8_t>(Div3(static_cast<uint32_t>(p0[1] + 2 * p1[1]))),
+    };
+    const uint8_t pb[4] = {
+        static_cast<uint8_t>(p0[2]),
+        static_cast<uint8_t>(p1[2]),
+        static_cast<uint8_t>(Div3(static_cast<uint32_t>(2 * p0[2] + p1[2]))),
+        static_cast<uint8_t>(Div3(static_cast<uint32_t>(p0[2] + 2 * p1[2]))),
+    };
+
+    // Pack (error << 2) | p into u32 so vminq_u32 preserves lowest-index tie-breaking
+    // (max squared RGB error is 3 * 255^2 = 195075; shifted left by 2 is 780300).
+    uint32x4_t best0, best1, best2, best3;
+    auto eval_quads = [&](uint32_t p, uint32x4_t& e0, uint32x4_t& e1,
+                          uint32x4_t& e2, uint32x4_t& e3) {
+        const uint8x16_t dr = vabdq_u8(r, vdupq_n_u8(pr[p]));
+        const uint8x16_t dg = vabdq_u8(g, vdupq_n_u8(pg[p]));
+        const uint8x16_t db = vabdq_u8(b, vdupq_n_u8(pb[p]));
+        const uint16x8_t r2l = vmull_u8(vget_low_u8(dr), vget_low_u8(dr));
+        const uint16x8_t g2l = vmull_u8(vget_low_u8(dg), vget_low_u8(dg));
+        const uint16x8_t b2l = vmull_u8(vget_low_u8(db), vget_low_u8(db));
+        const uint16x8_t r2h = vmull_high_u8(dr, dr);
+        const uint16x8_t g2h = vmull_high_u8(dg, dg);
+        const uint16x8_t b2h = vmull_high_u8(db, db);
+        const uint32x4_t pv = vdupq_n_u32(p);
+        e0 = vorrq_u32(vshlq_n_u32(vaddq_u32(vaddl_u16(vget_low_u16(r2l), vget_low_u16(g2l)),
+                                             vmovl_u16(vget_low_u16(b2l))), 2), pv);
+        e1 = vorrq_u32(vshlq_n_u32(vaddq_u32(vaddl_high_u16(r2l, g2l),
+                                             vmovl_high_u16(b2l)), 2), pv);
+        e2 = vorrq_u32(vshlq_n_u32(vaddq_u32(vaddl_u16(vget_low_u16(r2h), vget_low_u16(g2h)),
+                                             vmovl_u16(vget_low_u16(b2h))), 2), pv);
+        e3 = vorrq_u32(vshlq_n_u32(vaddq_u32(vaddl_high_u16(r2h, g2h),
+                                             vmovl_high_u16(b2h)), 2), pv);
+    };
+
+    eval_quads(0, best0, best1, best2, best3);
+    for (uint32_t p = 1; p < 4; ++p) {
+        uint32x4_t e0, e1, e2, e3;
+        eval_quads(p, e0, e1, e2, e3);
+        best0 = vminq_u32(best0, e0);
+        best1 = vminq_u32(best1, e1);
+        best2 = vminq_u32(best2, e2);
+        best3 = vminq_u32(best3, e3);
+    }
+
+    const uint32x4_t mask3 = vdupq_n_u32(3);
+    const uint16x8_t lo = vcombine_u16(vmovn_u32(vandq_u32(best0, mask3)),
+                                       vmovn_u32(vandq_u32(best1, mask3)));
+    const uint16x8_t hi = vcombine_u16(vmovn_u32(vandq_u32(best2, mask3)),
+                                       vmovn_u32(vandq_u32(best3, mask3)));
+    static constexpr int16_t kShifts[8] = {0, 2, 4, 6, 8, 10, 12, 14};
+    const int16x8_t shifts = vld1q_s16(kShifts);
+    const uint32_t indices = static_cast<uint32_t>(vaddvq_u16(vshlq_u16(lo, shifts))) |
+                             (static_cast<uint32_t>(vaddvq_u16(vshlq_u16(hi, shifts))) << 16);
+
+    out[0] = static_cast<uint8_t>(c0);
+    out[1] = static_cast<uint8_t>(c0 >> 8);
+    out[2] = static_cast<uint8_t>(c1);
+    out[3] = static_cast<uint8_t>(c1 >> 8);
+    std::memcpy(out + 4, &indices, 4);
+#else
     int low[3] = {255, 255, 255}, high[3] = {0, 0, 0};
     for (int i = 0; i < 16; ++i) {
         for (int c = 0; c < 3; ++c) {
@@ -371,11 +472,52 @@ void CompressColour(const uint8_t block[64], uint8_t out[8]) {
     out[2] = static_cast<uint8_t>(c1);
     out[3] = static_cast<uint8_t>(c1 >> 8);
     std::memcpy(out + 4, &indices, 4);
+#endif
 }
 
 // Alpha half of a BC3 block: eight interpolated levels between the block's
 // minimum and maximum.
 void CompressAlpha(const uint8_t block[64], uint8_t out[8]) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x16x4_t px = vld4q_u8(block);
+    const uint8x16_t a = px.val[3];
+    const uint8_t low = vminvq_u8(a), high = vmaxvq_u8(a);
+
+    uint8_t pal[8];
+    pal[0] = high;
+    pal[1] = low;
+    for (uint32_t k = 1; k <= 6; ++k) {
+        pal[1 + k] = static_cast<uint8_t>(Div7((7u - k) * high + k * low));
+    }
+
+    // Strict unsigned < keeps the lowest palette index on ties, matching the
+    // scalar loop over p = 0..7 without widening from u8 to u16.
+    uint8x16_t best_err = vabdq_u8(a, vdupq_n_u8(pal[0]));
+    uint8x16_t best_idx = vdupq_n_u8(0);
+    for (uint8_t p = 1; p < 8; ++p) {
+        const uint8x16_t err = vabdq_u8(a, vdupq_n_u8(pal[p]));
+        const uint8x16_t better = vcltq_u8(err, best_err);
+        best_idx = vbslq_u8(better, vdupq_n_u8(p), best_idx);
+        best_err = vminq_u8(best_err, err);
+    }
+
+    // Pack adjacent 3-bit indices into pairs, then four 12-bit groups in texel order.
+    static constexpr int16_t kPairShifts[8] = {0, 3, 0, 3, 0, 3, 0, 3};
+    static constexpr int32_t kQuadShifts[4] = {0, 6, 0, 6};
+    const int16x8_t pair_shifts = vld1q_s16(kPairShifts);
+    const int32x4_t quad_shifts = vld1q_s32(kQuadShifts);
+    const uint32x4_t p0 = vpaddlq_u16(vshlq_u16(vmovl_u8(vget_low_u8(best_idx)), pair_shifts));
+    const uint32x4_t p1 = vpaddlq_u16(vshlq_u16(vmovl_u8(vget_high_u8(best_idx)), pair_shifts));
+    const uint64x2_t q0 = vpaddlq_u32(vshlq_u32(p0, quad_shifts));
+    const uint64x2_t q1 = vpaddlq_u32(vshlq_u32(p1, quad_shifts));
+    const uint64_t indices =
+        vgetq_lane_u64(q0, 0) | (vgetq_lane_u64(q0, 1) << 12) |
+        (vgetq_lane_u64(q1, 0) << 24) | (vgetq_lane_u64(q1, 1) << 36);
+
+    out[0] = high;
+    out[1] = low;
+    for (int i = 0; i < 6; ++i) out[2 + i] = static_cast<uint8_t>((indices >> (8 * i)) & 0xFF);
+#else
     int low = 255, high = 0;
     for (int i = 0; i < 16; ++i) {
         const int value = block[i * 4 + 3];
@@ -405,6 +547,7 @@ void CompressAlpha(const uint8_t block[64], uint8_t out[8]) {
     out[0] = static_cast<uint8_t>(high);
     out[1] = static_cast<uint8_t>(low);
     for (int i = 0; i < 6; ++i) out[2 + i] = static_cast<uint8_t>((indices >> (8 * i)) & 0xFF);
+#endif
 }
 
 }  // namespace
