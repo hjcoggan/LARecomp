@@ -1,6 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu {
 
@@ -19,6 +24,16 @@ struct SwapChainState {
 
 constexpr bool ShouldRebuildSwapChain(const SwapChainState& current, const SwapChainState& requested,
                                       bool needs_recovery) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_swap_chain_should_rebuild(current.width, current.height, current.format,
+                                        current.color_space, current.buffer_count,
+                                        current.present_mode, current.flags, requested.width,
+                                        requested.height, requested.format, requested.color_space,
+                                        requested.buffer_count, requested.present_mode,
+                                        requested.flags, needs_recovery);
+  }
+#endif
   return needs_recovery || current != requested;
 }
 
@@ -33,6 +48,12 @@ constexpr bool ShouldRebuildSwapChain(const SwapChainState& current, const SwapC
 // is made. A chain whose constructor finished has a surface and a picked format. Direct3D 12 and Metal
 // chains hold no separate surface and no picked format: a failed one is already null.
 constexpr bool SwapChainUnusable(bool vulkan, bool surface_is_null, bool format_is_undefined) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_swap_chain_unusable(uint32_t(vulkan) | (uint32_t(surface_is_null) << 1) |
+                                  (uint32_t(format_is_undefined) << 2));
+  }
+#endif
   return vulkan && (surface_is_null || format_is_undefined);
 }
 
@@ -47,6 +68,12 @@ bool ApplySwapChainBoundary(Lost lost, Recover recover, ApplyHdr apply_hdr,
 }
 
 constexpr bool StartsSwapChainBoundaryAtPresent(bool frame_open, bool guest_present) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_swap_chain_starts_boundary_at_present(uint32_t(frame_open) |
+                                                    (uint32_t(guest_present) << 1));
+  }
+#endif
   return !frame_open && guest_present;
 }
 

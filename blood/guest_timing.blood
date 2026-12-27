@@ -1,0 +1,40 @@
+/// Guest phase classification and elapsed ticks, matching guest_timing_rules.h.
+namespace guest_timing
+
+/// Section ordinals: planar, environment, cascade, mirror, other.
+@export("la_guest_timing_phase_section")
+pub fn la_guest_timing_phase_section(phase: u32) -> u32 {
+    if phase == 0x2 { return 19 }
+    if phase == 0x4 || phase == 0x8 { return 20 }
+    if phase == 0x20 || phase == 0x40 || phase == 0x80 || phase == 0x100 { return 21 }
+    if phase == 0x1000000 { return 22 }
+    23
+}
+
+@export("la_guest_timing_elapsed")
+pub fn la_guest_timing_elapsed(begin: u64, end: u64) -> u64 {
+    if end > begin { return end - begin }
+    0
+}
+
+test "only exact phase values select a named section" {
+    assert la_guest_timing_phase_section(0x2) == 19
+    assert la_guest_timing_phase_section(0x4) == 20
+    assert la_guest_timing_phase_section(0x8) == 20
+    assert la_guest_timing_phase_section(0x20) == 21
+    assert la_guest_timing_phase_section(0x40) == 21
+    assert la_guest_timing_phase_section(0x80) == 21
+    assert la_guest_timing_phase_section(0x100) == 21
+    assert la_guest_timing_phase_section(0x1000000) == 22
+    assert la_guest_timing_phase_section(0) == 23
+    assert la_guest_timing_phase_section(0x10) == 23
+    assert la_guest_timing_phase_section(0xC) == 23
+    assert la_guest_timing_phase_section(0x120) == 23
+}
+
+test "elapsed ticks clamp backwards time and preserve full width" {
+    assert la_guest_timing_elapsed(7, 7) == 0
+    assert la_guest_timing_elapsed(0xFFFFFFFFFFFFFFFF, 0) == 0
+    assert la_guest_timing_elapsed(0, 0xFFFFFFFFFFFFFFFF) == 0xFFFFFFFFFFFFFFFF
+    assert la_guest_timing_elapsed(0x7FFFFFFFFFFFFFFF, 0x8000000000000000) == 1
+}

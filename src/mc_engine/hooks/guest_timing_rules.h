@@ -5,6 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mc::guest_timing {
 
@@ -25,6 +30,11 @@ inline constexpr size_t kSections = static_cast<size_t>(Section::kNone);
 static_assert(std::size(kNames) == kSections);
 
 constexpr Section PhaseSection(uint32_t phase) {
+#ifdef LARECOMP_BLOOD
+    if (!std::is_constant_evaluated()) {
+        return Section(la_guest_timing_phase_section(phase));
+    }
+#endif
     switch (phase) {
         case 0x2: return Section::kPlanarPhase;
         case 0x4:
@@ -39,6 +49,11 @@ constexpr Section PhaseSection(uint32_t phase) {
 }
 
 constexpr uint64_t Elapsed(uint64_t begin, uint64_t end) {
+#ifdef LARECOMP_BLOOD
+    if (!std::is_constant_evaluated()) {
+        return la_guest_timing_elapsed(begin, end);
+    }
+#endif
     return end > begin ? end - begin : 0;
 }
 

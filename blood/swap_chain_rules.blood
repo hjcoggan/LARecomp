@@ -1,0 +1,42 @@
+/// Swap-chain safety and boundary selection, matching swap_chain_rules.h.
+namespace swap_chain_rules
+
+/// Bits 0..2: Vulkan, null surface, undefined format.
+@export("la_swap_chain_unusable")
+pub fn la_swap_chain_unusable(flags: u32) -> bool {
+    (flags & 1) != 0 && (flags & 6) != 0
+}
+
+/// Bits 0..1: frame open, guest present.
+@export("la_swap_chain_starts_boundary_at_present")
+pub fn la_swap_chain_starts_boundary_at_present(flags: u32) -> bool {
+    (flags & 3) == 2
+}
+
+@export("la_swap_chain_should_rebuild")
+pub fn la_swap_chain_should_rebuild(
+    cur_w: u32, cur_h: u32, cur_fmt: u32, cur_cs: u32, cur_cnt: u32, cur_mode: u32, cur_flags: u32,
+    req_w: u32, req_h: u32, req_fmt: u32, req_cs: u32, req_cnt: u32, req_mode: u32, req_flags: u32,
+    needs_recovery: bool
+) -> bool {
+    needs_recovery || cur_w != req_w || cur_h != req_h || cur_fmt != req_fmt ||
+        cur_cs != req_cs || cur_cnt != req_cnt || cur_mode != req_mode || cur_flags != req_flags
+}
+
+test "only Vulkan requires a surface and a defined format" {
+    for flags in 0u32..8 {
+        assert la_swap_chain_unusable(flags) == (flags == 3 || flags == 5 || flags == 7)
+    }
+}
+
+test "guest present starts a boundary only outside an open frame" {
+    for flags in 0u32..4 {
+        assert la_swap_chain_starts_boundary_at_present(flags) == (flags == 2)
+    }
+}
+
+test "recovery or a state change forces a rebuild" {
+    assert !la_swap_chain_should_rebuild(1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, false)
+    assert la_swap_chain_should_rebuild(1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, true)
+    assert la_swap_chain_should_rebuild(1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 0x80000007, false)
+}

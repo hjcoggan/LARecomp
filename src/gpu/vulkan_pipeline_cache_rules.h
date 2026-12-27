@@ -9,6 +9,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu::vulkan_pipeline_cache {
 
@@ -24,6 +29,15 @@ struct Identity {
 
 // VkPipelineCacheHeaderVersionOne is 32 bytes, with its integers in little-endian order.
 inline std::optional<Identity> ReadIdentity(std::span<const uint8_t> header) {
+#ifdef LARECOMP_BLOOD
+  Identity identity{};
+  if (!la_vkcache_parse_header_ok(header.data(), header.size(), &identity.vendor_id,
+                                  &identity.device_id)) {
+    return std::nullopt;
+  }
+  std::copy_n(header.begin() + 16, identity.uuid.size(), identity.uuid.begin());
+  return identity;
+#else
   if (header.size() < kHeaderSize) {
     return std::nullopt;
   }
@@ -37,6 +51,7 @@ inline std::optional<Identity> ReadIdentity(std::span<const uint8_t> header) {
   Identity identity{read_u32(8), read_u32(12)};
   std::copy_n(header.begin() + 16, identity.uuid.size(), identity.uuid.begin());
   return identity;
+#endif
 }
 
 inline std::string FileName(const Identity& identity) {
@@ -48,6 +63,11 @@ inline std::string FileName(const Identity& identity) {
 }
 
 constexpr bool ValidSize(uint64_t size) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_vkcache_valid_size(size);
+  }
+#endif
   return size >= kHeaderSize && size <= kMaxBytes;
 }
 
@@ -56,10 +76,20 @@ inline bool ValidBlob(std::span<const uint8_t> data, const Identity& identity) {
 }
 
 constexpr bool ShouldSave(bool lost, uint64_t created, uint64_t last_saved) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_vkcache_should_save(lost, created, last_saved);
+  }
+#endif
   return !lost && created > last_saved;
 }
 
 constexpr bool Warm(uint64_t loaded_bytes) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_vkcache_warm(loaded_bytes);
+  }
+#endif
   return loaded_bytes > kHeaderSize;
 }
 

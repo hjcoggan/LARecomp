@@ -1,0 +1,73 @@
+/// Vulkan pipeline cache predicates, matching vulkan_pipeline_cache_rules.h.
+namespace vulkan_cache_rules
+
+@export("la_vkcache_valid_size")
+pub fn la_vkcache_valid_size(size: u64) -> bool {
+    size >= 32 && size <= 128 * 1024 * 1024
+}
+
+@export("la_vkcache_should_save")
+pub fn la_vkcache_should_save(lost: bool, created: u64, last_saved: u64) -> bool {
+    !lost && created > last_saved
+}
+
+@export("la_vkcache_warm")
+pub fn la_vkcache_warm(loaded_bytes: u64) -> bool {
+    loaded_bytes > 32
+}
+
+priv fn read_u32(hdr: [u8], offset: u64) -> u32 {
+    hdr[offset].to_u32() |
+        (hdr[offset + 1].to_u32() << 8) |
+        (hdr[offset + 2].to_u32() << 16) |
+        (hdr[offset + 3].to_u32() << 24)
+}
+
+/// Validate the version-one header before writing either identifier.
+@export("la_vkcache_parse_header_ok")
+pub fn la_vkcache_parse_header_ok(hdr: [u8], mut out_vendor: u32, mut out_device: u32) -> bool {
+    if hdr.len() < 32 { return false }
+    if read_u32(hdr, 0) != 32 || read_u32(hdr, 4) != 1 { return false }
+    out_vendor = read_u32(hdr, 8)
+    out_device = read_u32(hdr, 12)
+    true
+}
+
+test "header-only caches are valid but cold" {
+    assert !la_vkcache_valid_size(31)
+    assert la_vkcache_valid_size(32)
+    assert la_vkcache_valid_size(134217728)
+    assert !la_vkcache_valid_size(134217729)
+    assert !la_vkcache_warm(32)
+    assert la_vkcache_warm(33)
+}
+
+test "only new pipelines on a live device need saving" {
+    assert !la_vkcache_should_save(true, 2, 1)
+    assert !la_vkcache_should_save(false, 1, 2)
+    assert !la_vkcache_should_save(false, 2, 2)
+    assert la_vkcache_should_save(false, 0x100000000, 0xFFFFFFFF)
+}
+
+test "version-one identifiers are little endian and untouched on rejection" {
+    let hdr: [u8; 32] = [0; 32]
+    let short_hdr: [u8; 31] = [0; 31]
+    let vendor: u32 = 7
+    let device: u32 = 9
+    short_hdr[0] = 32
+    short_hdr[4] = 1
+    assert !la_vkcache_parse_header_ok(short_hdr, mut vendor, mut device)
+    hdr[4] = 1
+    assert !la_vkcache_parse_header_ok(hdr, mut vendor, mut device)
+    hdr[0] = 32
+    hdr[7] = 1
+    assert !la_vkcache_parse_header_ok(hdr, mut vendor, mut device)
+    assert vendor == 7 && device == 9
+    hdr[7] = 0
+    hdr[8] = 1
+    hdr[11] = 255
+    hdr[13] = 2
+    hdr[14] = 3
+    assert la_vkcache_parse_header_ok(hdr, mut vendor, mut device)
+    assert vendor == 0xFF000001 && device == 0x00030200
+}
