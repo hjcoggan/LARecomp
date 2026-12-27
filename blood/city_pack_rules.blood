@@ -1,0 +1,196 @@
+/// Pure integer/rule subset of src/bootprogress/city_pack_rules.h.
+/// PackState: 0=kCurrent, 1=kBuilding, 2=kMissing, 3=kStale,
+/// 4=kNoSource, 5=kFailed. Status: 0=kOk, 1=kUpToDate, 2=kNotNeeded,
+/// 3=kCancelled, 4=kFailed, 5=kNoArchive, 6=kNoPack, 7=kNotCurrent;
+/// other values use the C++ default ("failed", exit 1).
+/// ActionKind: 0=kNone, 1=kBuildShaderPacks, 2=kPrecachePipelines,
+/// 3=kBuildCityPack, 4=kBuildCityHit, 5=kCheckCityHit.
+/// String formatting (GroupThousands, MebiBytes, BuiltText, Field,
+/// Line*, HitBuiltText, HitCurrentText, DeepCheckText) is skipped: it
+/// needs std::string / snprintf.
+namespace city_pack_rules
+
+/// Facts flags: bit 0 = source_exists, bit 1 = pack_exists,
+/// bit 2 = current, bit 3 = building, bit 4 = failed.
+@export("la_cpack_state_for")
+pub fn la_cpack_state_for(flags: u32) -> u32 {
+    if (flags & 4) != 0 { return 0 }
+    if (flags & 8) != 0 { return 1 }
+    if (flags & 16) != 0 { return 5 }
+    if (flags & 1) == 0 { return 4 }
+    if (flags & 2) != 0 { 3 } else { 2 }
+}
+
+/// Bit 0 of flags: started_before. Only missing/stale want a build.
+@export("la_cpack_should_start_background_build")
+pub fn la_cpack_should_start_background_build(state: u32, flags: u32) -> bool {
+    (state == 2 || state == 3) && (flags & 1) == 0
+}
+
+/// clamp(hardware_threads / 4, 1, 4).
+@export("la_cpack_background_workers")
+pub fn la_cpack_background_workers(hardware_threads: u32) -> u32 {
+    let workers = hardware_threads / 4
+    if workers < 1 { return 1 }
+    if workers > 4 { return 4 }
+    workers
+}
+
+@export("la_cpack_status_name")
+pub fn la_cpack_status_name(status: u32) -> std.ffi.CStr {
+    if status == 0 { return std.ffi.cstr_static("ok") }
+    if status == 1 { return std.ffi.cstr_static("up to date") }
+    if status == 2 { return std.ffi.cstr_static("not needed") }
+    if status == 3 { return std.ffi.cstr_static("cancelled") }
+    if status == 5 { return std.ffi.cstr_static("no archive") }
+    if status == 6 { return std.ffi.cstr_static("no pack") }
+    if status == 7 { return std.ffi.cstr_static("not current") }
+    std.ffi.cstr_static("failed")
+}
+
+@export("la_cpack_exit_code_for")
+pub fn la_cpack_exit_code_for(status: u32) -> i32 {
+    if status <= 2 { 0 } else { 1 }
+}
+
+/// ActionFlags bits: 0 = shader_packs, 1 = precache, 2 = city_pack,
+/// 3 = city_hit, 4 = check_city_hit. First action in launcher order.
+@export("la_cpack_plan_first")
+pub fn la_cpack_plan_first(flags: u32) -> u32 {
+    if (flags & 1) != 0 { return 1 }
+    if (flags & 2) != 0 { return 2 }
+    if (flags & 4) != 0 { return 3 }
+    if (flags & 8) != 0 { return 4 }
+    if (flags & 16) != 0 { return 5 }
+    0
+}
+
+/// Then bits: 0 = then_city_pack, 1 = then_city_hit,
+/// 2 = then_check_city_hit. Set only when that action was given but
+/// is not the first action.
+@export("la_cpack_plan_then")
+pub fn la_cpack_plan_then(flags: u32) -> u32 {
+    let first = la_cpack_plan_first(flags)
+    let result: u32 = 0
+    if (flags & 4) != 0 && first != 3 { result |= 1 }
+    if (flags & 8) != 0 && first != 4 { result |= 2 }
+    if (flags & 16) != 0 && first != 5 { result |= 4 }
+    result
+}
+
+@export("la_cpack_plan_any")
+pub fn la_cpack_plan_any(flags: u32) -> bool {
+    la_cpack_plan_first(flags) != 0
+}
+
+test "state_for precedence: current, building, failed, no source" {
+    assert la_cpack_state_for(0) == 4
+    assert la_cpack_state_for(1) == 2
+    assert la_cpack_state_for(2) == 4
+    assert la_cpack_state_for(3) == 3
+    assert la_cpack_state_for(4) == 0
+    assert la_cpack_state_for(8) == 1
+    assert la_cpack_state_for(16) == 5
+    assert la_cpack_state_for(16 | 1) == 5
+    assert la_cpack_state_for(8 | 16) == 1
+    assert la_cpack_state_for(4 | 8 | 16) == 0
+    assert la_cpack_state_for(4 | 1 | 2) == 0
+    assert la_cpack_state_for(2 | 16) == 5
+    assert la_cpack_state_for(0xFFFFFFFF) == 0
+    for flags in 0u32..32 {
+        let want = if (flags & 4) != 0 { 0 } else if (flags & 8) != 0 { 1 }
+            else if (flags & 16) != 0 { 5 } else if (flags & 1) == 0 { 4 }
+            else if (flags & 2) != 0 { 3 } else { 2 }
+        assert la_cpack_state_for(flags) == want
+    }
+}
+
+test "should start only missing/stale and only once" {
+    assert la_cpack_should_start_background_build(2, 0)
+    assert la_cpack_should_start_background_build(3, 0)
+    assert !la_cpack_should_start_background_build(2, 1)
+    assert !la_cpack_should_start_background_build(3, 1)
+    for state in 0u32..8 {
+        assert la_cpack_should_start_background_build(state, 0) == (state == 2 || state == 3)
+        assert !la_cpack_should_start_background_build(state, 1)
+    }
+}
+
+test "background workers clamp quarter of hardware threads" {
+    assert la_cpack_background_workers(0) == 1
+    assert la_cpack_background_workers(1) == 1
+    assert la_cpack_background_workers(3) == 1
+    assert la_cpack_background_workers(4) == 1
+    assert la_cpack_background_workers(7) == 1
+    assert la_cpack_background_workers(8) == 2
+    assert la_cpack_background_workers(11) == 2
+    assert la_cpack_background_workers(12) == 3
+    assert la_cpack_background_workers(15) == 3
+    assert la_cpack_background_workers(16) == 4
+    assert la_cpack_background_workers(17) == 4
+    assert la_cpack_background_workers(0xFFFFFFFF) == 4
+    for ht in 0u32..40 {
+        let want = if ht / 4 < 1 { 1 } else if ht / 4 > 4 { 4 } else { ht / 4 }
+        assert la_cpack_background_workers(ht) == want
+    }
+}
+
+test "status names and exit codes, default is failed" {
+    assert std.ffi.CStr.len(la_cpack_status_name(0)) == 2
+    assert std.ffi.CStr.len(la_cpack_status_name(1)) == 10
+    assert std.ffi.CStr.len(la_cpack_status_name(2)) == 10
+    assert std.ffi.CStr.len(la_cpack_status_name(3)) == 9
+    assert std.ffi.CStr.len(la_cpack_status_name(4)) == 6
+    assert std.ffi.CStr.len(la_cpack_status_name(5)) == 10
+    assert std.ffi.CStr.len(la_cpack_status_name(6)) == 7
+    assert std.ffi.CStr.len(la_cpack_status_name(7)) == 11
+    assert std.ffi.CStr.len(la_cpack_status_name(8)) == 6
+    assert std.ffi.CStr.len(la_cpack_status_name(0xFFFFFFFF)) == 6
+    assert la_cpack_exit_code_for(0) == 0
+    assert la_cpack_exit_code_for(1) == 0
+    assert la_cpack_exit_code_for(2) == 0
+    for status in 3u32..10 {
+        assert la_cpack_exit_code_for(status) == 1
+    }
+    assert la_cpack_exit_code_for(0xFFFFFFFF) == 1
+}
+
+test "plan first in launcher order, then only non-first actions" {
+    assert la_cpack_plan_first(0) == 0
+    assert la_cpack_plan_first(1) == 1
+    assert la_cpack_plan_first(2) == 2
+    assert la_cpack_plan_first(4) == 3
+    assert la_cpack_plan_first(8) == 4
+    assert la_cpack_plan_first(16) == 5
+    assert la_cpack_plan_first(31) == 1
+    assert la_cpack_plan_first(30) == 2
+    assert la_cpack_plan_first(28) == 3
+    assert la_cpack_plan_first(24) == 4
+    assert la_cpack_plan_first(20) == 3
+    assert la_cpack_plan_first(0xFFFFFFFF) == 1
+    assert la_cpack_plan_then(0) == 0
+    assert la_cpack_plan_then(1) == 0
+    assert la_cpack_plan_then(4) == 0
+    assert la_cpack_plan_then(8) == 0
+    assert la_cpack_plan_then(16) == 0
+    assert la_cpack_plan_then(5) == 1
+    assert la_cpack_plan_then(9) == 2
+    assert la_cpack_plan_then(12) == 2
+    assert la_cpack_plan_then(20) == 4
+    assert la_cpack_plan_then(31) == 7
+    assert la_cpack_plan_then(28) == 6
+    assert !la_cpack_plan_any(0)
+    assert la_cpack_plan_any(1)
+    assert la_cpack_plan_any(16)
+    for flags in 0u32..32 {
+        let first = if (flags & 1) != 0 { 1 } else if (flags & 2) != 0 { 2 }
+            else if (flags & 4) != 0 { 3 } else if (flags & 8) != 0 { 4 }
+            else if (flags & 16) != 0 { 5 } else { 0 }
+        assert la_cpack_plan_first(flags) == first
+        let then = ((if (flags & 4) != 0 && first != 3 { 1 } else { 0 }) |
+            (if (flags & 8) != 0 && first != 4 { 2 } else { 0 }) |
+            (if (flags & 16) != 0 && first != 5 { 4 } else { 0 }))
+        assert la_cpack_plan_then(flags) == then
+        assert la_cpack_plan_any(flags) == (first != 0)
+    }
+}

@@ -1,0 +1,61 @@
+/// Pure rule subset of src/bootprogress/pack_folder_rules.h and
+/// src/bootprogress/pack_progress_rules.h.
+/// PackFolderFor's actual std::filesystem::path join (cache_root /
+/// "shaders", or an empty path) is skipped: only its pure decision
+/// (non-empty cache_root named by the player) and the "shaders"
+/// suffix are ported. The phase lines are the header's constants.
+namespace pack_rules
+
+/// Bit 0 of flags: named_by_player. True only when the cache root
+/// is non-empty and the player named it.
+@export("la_pack_uses_cache_folder")
+pub fn la_pack_uses_cache_folder(cache_root_len: u64, flags: u32) -> bool {
+    cache_root_len != 0 && (flags & 1) != 0
+}
+
+@export("la_pack_pack_folder_suffix")
+pub fn la_pack_pack_folder_suffix() -> std.ffi.CStr {
+    std.ffi.cstr_static("shaders")
+}
+
+@export("la_pack_shader_phases_line")
+pub fn la_pack_shader_phases_line() -> std.ffi.CStr {
+    std.ffi.cstr_static("@shaderpack|phases|Reading game files:1:Read game files;Compiling shaders:25:Compile shaders;Writing the shader pack:1:Write shader pack;Preparing the shader variants:69:Prepare shader variants;Composing the shader variants:4:Combine shader variants")
+}
+
+@export("la_pack_city_phases_line")
+pub fn la_pack_city_phases_line() -> std.ffi.CStr {
+    std.ffi.cstr_static("@citypack|phases|far level of detail:6:Build distant geometry;lamps:1:Build lamps;city sectors:93:Build city sectors")
+}
+
+@export("la_pack_city_hit_phases_line")
+pub fn la_pack_city_hit_phases_line() -> std.ffi.CStr {
+    std.ffi.cstr_static("@citypack|phases|city textures:17:Read city textures;city texture files:4:Write city textures;far level of detail:3:Build distant geometry;city hit sectors:76:Build city hit sectors")
+}
+
+@export("la_pack_city_hit_check_phases_line")
+pub fn la_pack_city_hit_check_phases_line() -> std.ffi.CStr {
+    std.ffi.cstr_static("@citypack|phases|checking the city pack:37:Check city pack;checking the city hit file:44:Check city hit file;checking the city textures:19:Check city textures")
+}
+
+test "uses cache folder only when non-empty and player-named" {
+    assert !la_pack_uses_cache_folder(0, 0)
+    assert !la_pack_uses_cache_folder(0, 1)
+    assert !la_pack_uses_cache_folder(1, 0)
+    assert la_pack_uses_cache_folder(1, 1)
+    assert la_pack_uses_cache_folder(0xFFFFFFFFFFFFFFFFu64, 1)
+    assert !la_pack_uses_cache_folder(0xFFFFFFFFFFFFFFFFu64, 0)
+    assert la_pack_uses_cache_folder(5, 3)
+    assert !la_pack_uses_cache_folder(5, 2)
+}
+
+test "pack folder suffix is shaders" {
+    assert std.ffi.CStr.len(la_pack_pack_folder_suffix()) == 7
+}
+
+test "phase lines have the header lengths" {
+    assert std.ffi.CStr.len(la_pack_shader_phases_line()) == 249
+    assert std.ffi.CStr.len(la_pack_city_phases_line()) == 116
+    assert std.ffi.CStr.len(la_pack_city_hit_phases_line()) == 181
+    assert std.ffi.CStr.len(la_pack_city_hit_check_phases_line()) == 158
+}

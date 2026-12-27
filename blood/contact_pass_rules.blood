@@ -1,0 +1,259 @@
+/// Pure subset of src/gpu/contact_pass_rules.h and the pure dependency rules
+/// it composes (car_shadow_map, traffic_shadow, city_rt, car_rt_ao, gfx_preset,
+/// contact_trace, car_frame_rules). String settings are encoded by the caller:
+/// player: 0="off", 1="high", 2="ultra", 3=auto/unknown (case-insensitive);
+/// traffic: 0="off", 1="near" (incl. "auto"), 2="all";
+/// city choice: 0=auto, 1="off", 2="high", 3="ultra";
+/// car_rt: 0="off", 1="ao", 2="contact", 3="both", 4="auto";
+/// preset: 0=vanilla, 1=enhanced, 2=enhanced_rt, 3=custom/unknown.
+/// Levels: 0=kOff, 1=kHigh, 2=kUltra. GpuClass: 0=kLow, 1=kMid, 2=kHigh.
+/// RtTier: 0=kNone, 1=kWeak, 2=kStrong. Blockers: 0=kOff, 1=kBend, 2=kMarch.
+/// Boolean parameters are packed into `u32` flags.
+namespace contact_pass_rules
+
+@export("la_cpass_max_level")
+pub fn la_cpass_max_level(a: u32, b: u32) -> u32 {
+    if a < b { b } else { a }
+}
+
+/// Flags: bit 0 = map_owns.
+@export("la_cpass_keep_map_level_during_drain")
+pub fn la_cpass_keep_map_level_during_drain(active_terms: u32, map_level: u32, flags: u32) -> u32 {
+    let held = if (flags & 1) != 0 { map_level } else { 0 }
+    la_cpass_max_level(active_terms, held)
+}
+
+/// Flags: bit 0 = under_vehicle.
+@export("la_cpass_needs_player_identity")
+pub fn la_cpass_needs_player_identity(flags: u32) -> bool {
+    (flags & 1) != 0
+}
+
+@export("la_cpass_player_level")
+pub fn la_cpass_player_level(player_code: u32) -> u32 {
+    if player_code == 0 { return 0 }
+    if player_code == 1 { return 1 }
+    2
+}
+
+@export("la_cpass_city_level")
+pub fn la_cpass_city_level(cls: u32, rt_tier: u32, city_choice: u32) -> u32 {
+    if rt_tier == 0 { return 0 }
+    if city_choice == 0 { return 0 }
+    if city_choice == 1 { return 0 }
+    if city_choice == 2 { return 1 }
+    if city_choice == 3 { return 2 }
+    0
+}
+
+/// Flags: bit 0 = ambient_occlusion == "rt".
+@export("la_cpass_car_setting")
+pub fn la_cpass_car_setting(car_rt_code: u32, preset_code: u32, flags: u32) -> u32 {
+    if car_rt_code != 4 { return car_rt_code }
+    if preset_code == 2 { return 3 }
+    if preset_code >= 3 { return if (flags & 1) != 0 { 3 } else { 0 } }
+    0
+}
+
+/// Flags: bit 0 = map, 1 = city_sun, 2 = car_sun, 3 = under_vehicle.
+@export("la_cpass_contact_pass_wanted")
+pub fn la_cpass_contact_pass_wanted(flags: u32, blockers: u32) -> bool {
+    (flags & 1) != 0 || (flags & 2) != 0 || (flags & 4) != 0 || (flags & 8) != 0 || blockers != 0
+}
+
+@export("la_cpass_under_cast_distance")
+pub fn la_cpass_under_cast_distance(radius: f32) -> f32 {
+    if radius != radius { return radius }
+    if radius < 12.0 { 12.0 } else { radius }
+}
+
+/// Traffic LimitsFor: defaults radius 0, cars 0, cascades 4.
+@export("la_cpass_traffic_limits")
+pub fn la_cpass_traffic_limits(mode: u32, radius_override: f64, cars_override: i32, cascades_override: i32,
+                              mut out_radius: f32, mut out_cars: u32, mut out_cascades: u32) {
+    out_radius = 0.0
+    out_cars = 0
+    out_cascades = 4
+    if mode == 0 { return }
+    if mode == 1 {
+        out_radius = 40.0
+        out_cars = 4
+    } else {
+        out_radius = 150.0
+        out_cars = 16
+    }
+    if radius_override > 0.0 {
+        let capped = if radius_override < 1000.0 { radius_override } else { 1000.0 }
+        out_radius = capped.to_f32()
+    }
+    if cars_override > 0 {
+        out_cars = if cars_override < 24 { cars_override.to_u32() } else { 24 }
+    }
+    if cascades_override >= 1 && cascades_override <= 4 {
+        out_cascades = cascades_override.to_u32()
+    }
+}
+
+/// Decide. Outputs: level, flags (bit 0 = map, 1 = city_sun, 2 = car_sun,
+/// 3 = under_vehicle, 4 = wanted), and under_vehicle_stand_aside.
+@export("la_cpass_decide")
+pub fn la_cpass_decide(player_code: u32, traffic_code: u32, city_choice: u32, cls: u32, rt_tier: u32,
+                       car_rt_code: u32, preset_code: u32, blockers: u32, traffic_radius: f64,
+                       traffic_cars: i32, traffic_cascades: i32, traffic_cutoff: f32,
+                       flags: u32, mut out_level: u32, mut out_flags: u32, mut out_stand_aside: f32) {
+    let player_level = la_cpass_player_level(player_code)
+    let map = player_level != 0
+    let traffic = traffic_code != 0
+    let lim_radius: f32 = 0.0
+    let lim_cars: u32 = 0
+    let lim_cascades: u32 = 4
+    la_cpass_traffic_limits(traffic_code, traffic_radius, traffic_cars, traffic_cascades,
+                            mut lim_radius, mut lim_cars, mut lim_cascades)
+    let city_level = la_cpass_city_level(cls, rt_tier, city_choice)
+    let setting = la_cpass_car_setting(car_rt_code, preset_code, flags)
+    let car_sun = rt_tier != 0 && (setting == 2 || setting == 3)
+    let under_vehicle = traffic
+    let stand_aside: f32 = if traffic {
+        if std.f32.is_finite(traffic_cutoff) && traffic_cutoff >= 0.0 {
+            traffic_cutoff
+        } else {
+            let fallback = la_cpass_under_cast_distance(lim_radius)
+            if fallback > 15.0 { fallback } else { 15.0 }
+        }
+    } else { 0.0 }
+    let wanted = la_cpass_contact_pass_wanted(
+        (if map { 1 } else { 0 }) | (if city_level != 0 { 2 } else { 0 }) |
+            (if car_sun { 4 } else { 0 }) | (if under_vehicle { 8 } else { 0 }), blockers)
+    let level: u32 = 0
+    if map { level = la_cpass_max_level(level, 1) }
+    if traffic { level = la_cpass_max_level(level, 1) }
+    if city_level != 0 || car_sun { level = la_cpass_max_level(level, 2) }
+    if blockers != 0 { level = la_cpass_max_level(level, 1) }
+    out_level = level
+    out_flags = (if map { 1 } else { 0 }) | (if city_level != 0 { 2 } else { 0 }) |
+        (if car_sun { 4 } else { 0 }) | (if under_vehicle { 8 } else { 0 }) | (if wanted { 16 } else { 0 })
+    out_stand_aside = stand_aside
+}
+
+/// Flags: bit 0 = under_vehicle, bit 1 = sun_and_weather_active, bit 2 = stencil_available.
+@export("la_cpass_under_vehicle_weight")
+pub fn la_cpass_under_vehicle_weight(flags: u32) -> f32 {
+    if (flags & 1) != 0 && (flags & 2) != 0 && (flags & 4) != 0 { 1.0 } else { 0.0 }
+}
+
+/// Flags: bit 0 = stencil_available. StencilIdBit: 1 << id for 0 < id < 24, else 0.
+@export("la_cpass_player_depth_tag_ready")
+pub fn la_cpass_player_depth_tag_ready(player_id: u32, stencil_mask: u32, flags: u32) -> bool {
+    if (flags & 1) == 0 { return false }
+    if player_id == 0 || player_id >= 24 { return false }
+    (stencil_mask & (1 << player_id)) != 0
+}
+
+/// ShouldLogRadiusFallback. Flags: bit 0 = under_vehicle, bit 1 = active,
+/// bit 2 = has_frame. `frame` is the selection frame (0 = none).
+@export("la_cpass_should_log_radius_fallback")
+pub fn la_cpass_should_log_radius_fallback(frame: u64, cutoff: f32, flags: u32, mut already_logged: bool) -> bool {
+    let usable = (flags & 4) != 0 && frame != 0 && std.f32.is_finite(cutoff) && cutoff >= 0.0
+    if usable {
+        already_logged = false
+        return false
+    }
+    if already_logged || (flags & 1) == 0 || (flags & 2) == 0 { return false }
+    already_logged = true
+    true
+}
+
+test "levels and helpers" {
+    assert la_cpass_max_level(0, 2) == 2
+    assert la_cpass_max_level(2, 1) == 2
+    assert la_cpass_max_level(1, 1) == 1
+    assert la_cpass_keep_map_level_during_drain(1, 2, 1) == 2
+    assert la_cpass_keep_map_level_during_drain(1, 2, 0) == 1
+    assert la_cpass_keep_map_level_during_drain(0, 0, 1) == 0
+    assert la_cpass_needs_player_identity(1)
+    assert !la_cpass_needs_player_identity(0)
+    assert la_cpass_player_level(0) == 0
+    assert la_cpass_player_level(1) == 1
+    assert la_cpass_player_level(2) == 2
+    assert la_cpass_player_level(3) == 2
+    assert la_cpass_city_level(2, 0, 3) == 0
+    assert la_cpass_city_level(2, 2, 0) == 0
+    assert la_cpass_city_level(2, 2, 1) == 0
+    assert la_cpass_city_level(2, 2, 2) == 1
+    assert la_cpass_city_level(2, 2, 3) == 2
+    assert la_cpass_city_level(0, 1, 2) == 1
+    assert la_cpass_car_setting(4, 2, 0) == 3
+    assert la_cpass_car_setting(4, 3, 1) == 3
+    assert la_cpass_car_setting(4, 3, 0) == 0
+    assert la_cpass_car_setting(4, 0, 1) == 0
+    assert la_cpass_car_setting(4, 1, 1) == 0
+    assert la_cpass_car_setting(2, 0, 0) == 2
+    assert la_cpass_under_cast_distance(5.0) == 12.0
+    assert la_cpass_under_cast_distance(12.0) == 12.0
+    assert la_cpass_under_cast_distance(20.0) == 20.0
+    assert la_cpass_contact_pass_wanted(0, 0) == false
+    assert la_cpass_contact_pass_wanted(1, 0)
+    assert la_cpass_contact_pass_wanted(0, 1)
+}
+
+test "traffic limits overrides and clamps" {
+    let r: f32 = 0.0
+    let c: u32 = 0
+    let casc: u32 = 0
+    la_cpass_traffic_limits(0, 10.0, 5, 2, mut r, mut c, mut casc)
+    assert r == 0.0 && c == 0 && casc == 4
+    la_cpass_traffic_limits(1, 0.0, 0, 0, mut r, mut c, mut casc)
+    assert r == 40.0 && c == 4 && casc == 4
+    la_cpass_traffic_limits(2, 0.0, 0, 0, mut r, mut c, mut casc)
+    assert r == 150.0 && c == 16 && casc == 4
+    la_cpass_traffic_limits(1, 2000.0, 100, 3, mut r, mut c, mut casc)
+    assert r == 1000.0 && c == 24 && casc == 3
+    la_cpass_traffic_limits(1, -1.0, -1, 0, mut r, mut c, mut casc)
+    assert r == 40.0 && c == 4 && casc == 4
+    la_cpass_traffic_limits(1, 0.0, 0, 5, mut r, mut c, mut casc)
+    assert casc == 4
+}
+
+test "decide: off, traffic, city and car sun" {
+    let level: u32 = 0
+    let flags: u32 = 0
+    let aside: f32 = 0.0
+    la_cpass_decide(0, 0, 1, 0, 0, 0, 3, 0, 0.0, 0, 0, -1.0, 0, mut level, mut flags, mut aside)
+    assert level == 0 && flags == 0 && aside == 0.0
+    la_cpass_decide(0, 1, 1, 2, 2, 0, 3, 0, 0.0, 0, 0, -1.0, 0, mut level, mut flags, mut aside)
+    assert level == 1 && flags == 24 && aside == 40.0
+    la_cpass_decide(0, 1, 1, 2, 2, 0, 3, 0, 0.0, 0, 0, 7.5, 0, mut level, mut flags, mut aside)
+    assert aside == 7.5
+    la_cpass_decide(1, 0, 3, 2, 2, 0, 3, 0, 0.0, 0, 0, -1.0, 0, mut level, mut flags, mut aside)
+    assert level == 2 && flags == 19
+    la_cpass_decide(0, 0, 1, 2, 2, 4, 2, 0, 0.0, 0, 0, -1.0, 0, mut level, mut flags, mut aside)
+    assert level == 2 && flags == 20
+    la_cpass_decide(0, 0, 1, 2, 2, 4, 2, 0, 0.0, 0, 0, -1.0, 0, mut level, mut flags, mut aside)
+    assert level == 2
+    la_cpass_decide(0, 0, 1, 2, 0, 4, 2, 0, 0.0, 0, 0, -1.0, 0, mut level, mut flags, mut aside)
+    assert level == 0 && flags == 0
+    la_cpass_decide(0, 0, 1, 0, 0, 0, 3, 1, 0.0, 0, 0, -1.0, 0, mut level, mut flags, mut aside)
+    assert level == 1 && flags == 16
+}
+
+test "weights, depth tag and log fallback" {
+    assert la_cpass_under_vehicle_weight(7) == 1.0
+    assert la_cpass_under_vehicle_weight(3) == 0.0
+    assert la_cpass_under_vehicle_weight(6) == 0.0
+    assert la_cpass_under_vehicle_weight(0) == 0.0
+    assert la_cpass_player_depth_tag_ready(1, 2, 1)
+    assert !la_cpass_player_depth_tag_ready(1, 1, 1)
+    assert !la_cpass_player_depth_tag_ready(0, 1, 1)
+    assert !la_cpass_player_depth_tag_ready(24, 0x80000000, 1)
+    assert !la_cpass_player_depth_tag_ready(1, 2, 0)
+    let logged: bool = false
+    assert !la_cpass_should_log_radius_fallback(1, 5.0, 7, mut logged)
+    assert !logged
+    assert la_cpass_should_log_radius_fallback(0, -1.0, 3, mut logged)
+    assert logged
+    assert !la_cpass_should_log_radius_fallback(0, -1.0, 3, mut logged)
+    assert la_cpass_should_log_radius_fallback(0, -1.0, 3, mut logged) == false
+    logged = false
+    assert !la_cpass_should_log_radius_fallback(0, -1.0, 1, mut logged)
+    assert !logged
+}
