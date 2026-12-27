@@ -19,7 +19,8 @@ constexpr bool ShouldSpin(std::string_view mode) {
 constexpr bool MayUseComposedCopy(bool windows, bool vulkan, uint32_t vendor_id) {
 #ifdef LARECOMP_BLOOD
   if (!std::is_constant_evaluated()) {
-    return la_render_wait_may_use_composed_copy(windows, vulkan, vendor_id);
+    return la_render_wait_may_use_composed_copy(
+        (windows ? 1u : 0u) | (vulkan ? 2u : 0u), vendor_id);
   }
 #endif
   return windows && vulkan && vendor_id == 0x10DE;
@@ -30,7 +31,8 @@ constexpr bool MayUseComposedCopy(bool windows, bool vulkan, uint32_t vendor_id)
 constexpr uint32_t ComposedPresentCeiling(bool exclusive, bool enabled, uint32_t refresh_hz) {
 #ifdef LARECOMP_BLOOD
   if (!std::is_constant_evaluated()) {
-    return la_render_wait_composed_present_ceiling(exclusive, enabled, refresh_hz);
+    return la_render_wait_composed_present_ceiling(
+        (exclusive ? 1u : 0u) | (enabled ? 2u : 0u), refresh_hz);
   }
 #endif
   if (exclusive || !enabled) {

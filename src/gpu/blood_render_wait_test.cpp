@@ -21,8 +21,10 @@ static bool Check(bool windows, bool vulkan, uint32_t vendor, bool exclusive, bo
   const auto rate = rw::LimitRenderRateForPresents(limit, ceiling, count);
   const auto due = rw::ComposedPresentDue(last, frequency, ceiling);
 #ifdef LARECOMP_BLOOD
-  return copy == la_render_wait_may_use_composed_copy(windows, vulkan, vendor) &&
-         hz == la_render_wait_composed_present_ceiling(exclusive, enabled, refresh) &&
+  return copy == la_render_wait_may_use_composed_copy(
+                     (windows ? 1u : 0u) | (vulkan ? 2u : 0u), vendor) &&
+         hz == la_render_wait_composed_present_ceiling(
+                   (exclusive ? 1u : 0u) | (enabled ? 2u : 0u), refresh) &&
          rate == la_render_wait_limit_render_rate(limit, ceiling, count) &&
          due == la_render_wait_composed_present_due(last, frequency, ceiling);
 #else

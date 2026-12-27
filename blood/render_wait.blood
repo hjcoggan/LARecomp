@@ -2,13 +2,13 @@
 namespace render_wait
 
 @export("la_render_wait_may_use_composed_copy")
-pub fn la_render_wait_may_use_composed_copy(windows: bool, vulkan: bool, vendor_id: u32) -> bool {
-    windows && vulkan && vendor_id == 0x10de
+pub fn la_render_wait_may_use_composed_copy(flags: u32, vendor_id: u32) -> bool {
+    (flags & 1) != 0 && (flags & 2) != 0 && vendor_id == 0x10de
 }
 
 @export("la_render_wait_composed_present_ceiling")
-pub fn la_render_wait_composed_present_ceiling(exclusive: bool, enabled: bool, refresh_hz: u32) -> u32 {
-    if exclusive || !enabled { return 0 }
+pub fn la_render_wait_composed_present_ceiling(flags: u32, refresh_hz: u32) -> u32 {
+    if (flags & 1) != 0 || (flags & 2) == 0 { return 0 }
     if refresh_hz <= 1 { 60 } else if refresh_hz > 120 { 120 } else { refresh_hz }
 }
 
@@ -29,18 +29,18 @@ pub fn la_render_wait_composed_present_due(last_present: i64, frequency: i64, ce
 }
 
 test "windowed NVIDIA Vulkan copy path and refresh bounds" {
-    assert la_render_wait_may_use_composed_copy(true, true, 0x10de)
-    assert !la_render_wait_may_use_composed_copy(false, true, 0x10de)
-    assert !la_render_wait_may_use_composed_copy(true, false, 0x10de)
-    assert !la_render_wait_may_use_composed_copy(true, true, 0x1002)
-    assert la_render_wait_composed_present_ceiling(true, true, 60) == 0
-    assert la_render_wait_composed_present_ceiling(false, false, 60) == 0
-    assert la_render_wait_composed_present_ceiling(false, true, 0) == 60
-    assert la_render_wait_composed_present_ceiling(false, true, 1) == 60
-    assert la_render_wait_composed_present_ceiling(false, true, 60) == 60
-    assert la_render_wait_composed_present_ceiling(false, true, 120) == 120
-    assert la_render_wait_composed_present_ceiling(false, true, 240) == 120
-    assert la_render_wait_composed_present_ceiling(false, true, 360) == 120
+    assert la_render_wait_may_use_composed_copy(3, 0x10de)
+    assert !la_render_wait_may_use_composed_copy(2, 0x10de)
+    assert !la_render_wait_may_use_composed_copy(1, 0x10de)
+    assert !la_render_wait_may_use_composed_copy(3, 0x1002)
+    assert la_render_wait_composed_present_ceiling(3, 60) == 0
+    assert la_render_wait_composed_present_ceiling(0, 60) == 0
+    assert la_render_wait_composed_present_ceiling(2, 0) == 60
+    assert la_render_wait_composed_present_ceiling(2, 1) == 60
+    assert la_render_wait_composed_present_ceiling(2, 60) == 60
+    assert la_render_wait_composed_present_ceiling(2, 120) == 120
+    assert la_render_wait_composed_present_ceiling(2, 240) == 120
+    assert la_render_wait_composed_present_ceiling(2, 360) == 120
 }
 
 test "render caps and rounded present intervals" {
