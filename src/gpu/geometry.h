@@ -295,7 +295,7 @@ class GeometryCache {
   std::vector<uint8_t> scratch_fold_;
   std::vector<uint8_t> scratch_convert_;  // a view's bytes before they go to the ring
   uint32_t previous_convert_length_ = 0;
-  std::vector<uint8_t> scratch_rects_;
+  std::vector<uint8_t> scratch_corners_;
 
   uint64_t region_serial_ = 0;  // Region::serial of the last region made
   uint32_t slot_ = 0;

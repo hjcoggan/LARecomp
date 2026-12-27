@@ -87,7 +87,7 @@ void ApplyEndian(uint8_t* dst, const uint8_t* src, uint32_t length, uint32_t end
 // For whole quads with a uniform dword swap, keep one swapped vertex in
 // registers and write four consecutive copies without touching scratch.
 bool FoldDwords(const StreamPlan& plan, const uint8_t* src, uint32_t count, uint8_t* dst) {
-  if (count % 4 || (plan.stride != 32 && plan.stride != 48)) return false;
+  if (count % 4) return false;
   for (const SwapRange& range : plan.swaps) {
     if (range.unit != 4) return false;
   }
@@ -105,7 +105,13 @@ bool FoldDwords(const StreamPlan& plan, const uint8_t* src, uint32_t count, uint
     }
     return true;
   };
-  return plan.stride == 32 ? fold.operator()<32>() : fold.operator()<48>();
+  switch (plan.stride) {
+    case 16: return fold.operator()<16>();
+    case 32: return fold.operator()<32>();
+    case 48: return fold.operator()<48>();
+    case 64: return fold.operator()<64>();
+    default: return false;
+  }
 }
 #endif
 
@@ -802,7 +808,9 @@ bool GeometryCache::SynthesizeRects(const DrawView& view, const uint8_t* be, uin
   // Swap the three corners of each rectangle into host order (the stream's
   // own plan), pick the diagonal like Xenia (strict comparisons), write a, b,
   // c and d = b + c - a.
-  std::vector<uint8_t> corners(size_t(stride) * 3);
+  // Only the three source corners are read back. Write the result directly to the ring.
+  auto& corners = scratch_corners_;
+  if (corners.size() < size_t(stride) * 3) corners.resize(size_t(stride) * 3);
   const uint32_t rects = vertices / 3;
   for (uint32_t rect = 0; rect < rects; ++rect) {
     SwapVertices(plan, be + size_t(rect) * 3 * stride, stride * 3, corners.data());
@@ -1034,11 +1042,9 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
         if (!span) {
           return Result::kUpload;
         }
-        scratch_rects_.resize(bytes);
-        if (!SynthesizeRects(view, view.inline_data(), r.count, plan, scratch_rects_.data())) {
+        if (!SynthesizeRects(view, view.inline_data(), r.count, plan, span.cpu)) {
           return Result::kRectNoPosition;
         }
-        std::memcpy(span.cpu, scratch_rects_.data(), bytes);
         ref = span.reference();
       } else {
         bytes = r.inline_bytes;
@@ -1138,11 +1144,9 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
         if (!span) {
           return Result::kUpload;
         }
-        scratch_rects_.resize(bytes);
-        if (!SynthesizeRects(view, src, r.count, plan, scratch_rects_.data())) {
+        if (!SynthesizeRects(view, src, r.count, plan, span.cpu)) {
           return Result::kRectNoPosition;
         }
-        std::memcpy(span.cpu, scratch_rects_.data(), bytes);
         stats_.host_made_bytes += bytes;
         ref = span.reference();
       } else {

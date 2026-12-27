@@ -57,6 +57,7 @@
 #include <plume_render_interface.h>
 
 #include "backend.h"
+#include "cpu_timing.h"
 #include "frame.h"
 
 namespace mcla::gpu {
@@ -112,11 +113,38 @@ class UploadRing {
 
   // `slot` is the frame slot being recorded; `alignment` a power of two. An
   // empty span when the memory cannot be had (logged).
-  UploadSpan Allocate(uint32_t slot, uint64_t size, uint64_t alignment);
+  UploadSpan Allocate(uint32_t slot, uint64_t size, uint64_t alignment) {
+    const cpu_timing::Scope cpu_scope(cpu_timing::Section::kUploadRing);
+    if (!device_ || slot >= kFramesInFlight) {
+      return {};
+    }
+    if (size == 0 || size > kChunkSize || !ValidAlignment(alignment)) {
+      return AllocateSlow(slot, size, alignment);
+    }
+    Slot& s = slots_[slot];
+    while (s.current < s.chunks.size()) {
+      if (const UploadSpan span = AllocateFromChunk(s.chunks[s.current], size, alignment)) {
+        return span;
+      }
+      ++s.current;
+    }
+    return AllocateSlow(slot, size, alignment);
+  }
 
   // Try a batched reservation in the current chunk. On failure, the caller can
   // still make its original requests at the same offsets or across chunks.
-  UploadSpan TryAllocateCurrent(uint32_t slot, uint64_t size, uint64_t alignment);
+  UploadSpan TryAllocateCurrent(uint32_t slot, uint64_t size, uint64_t alignment) {
+    const cpu_timing::Scope cpu_scope(cpu_timing::Section::kUploadRing);
+    if (!device_ || slot >= kFramesInFlight || size == 0 || size > kChunkSize ||
+        !ValidAlignment(alignment)) {
+      return {};
+    }
+    Slot& s = slots_[slot];
+    if (s.current >= s.chunks.size()) {
+      return {};
+    }
+    return AllocateFromChunk(s.chunks[s.current], size, alignment);
+  }
 
   // After the FrameRing waited `slot`'s fence: everything allocated from it is
   // free again.
@@ -146,7 +174,22 @@ class UploadRing {
   static constexpr uint32_t kSpareSlot = ~0u;
   bool CreateChunk(uint32_t slot, uint64_t size, Chunk& out);
   static void DestroyChunk(Chunk& chunk);
-  static UploadSpan AllocateFromChunk(Chunk& chunk, uint64_t size, uint64_t alignment);
+  static constexpr bool ValidAlignment(uint64_t alignment) {
+    return alignment != 0 && alignment <= kChunkSize && (alignment & (alignment - 1)) == 0;
+  }
+
+  // Only mapped, regular chunks reach here. With used, alignment and size each
+  // bounded by kChunkSize, neither the rounding nor the end can overflow.
+  static UploadSpan AllocateFromChunk(Chunk& chunk, uint64_t size, uint64_t alignment) {
+    const uint64_t offset = (chunk.used + alignment - 1) & ~(alignment - 1);
+    const uint64_t end = offset + size;
+    if (end > chunk.size) {
+      return {};
+    }
+    chunk.used = end;
+    return {chunk.buffer.get(), offset, chunk.cpu + offset, size, chunk.device_address + offset};
+  }
+  UploadSpan AllocateSlow(uint32_t slot, uint64_t size, uint64_t alignment);
 
   // Whether `extra` more chunks keep the adapter's use under kTargetPercent of the budget (true
   // when it reports none). Makes new spares only; see the top of the file.

@@ -1,0 +1,110 @@
+/// Camera reuse and minimap cadence. Return codes follow view_hold::Decision.
+namespace view_hold
+
+priv fn dot(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    ax * bx + ay * by + az * bz
+}
+
+@export("la_view_hold_positioned")
+pub fn la_view_hold_positioned(px: f32, py: f32, pz: f32, fx: f32, fy: f32, fz: f32,
+                               ux: f32, uy: f32, uz: f32) -> bool {
+    valid_camera(px, py, pz, fx, fy, fz, ux, uy, uz)
+}
+
+priv fn valid_camera(px: f32, py: f32, pz: f32, fx: f32, fy: f32, fz: f32,
+                     ux: f32, uy: f32, uz: f32) -> bool {
+    if !(px.abs() <= 1000000.0 && py.abs() <= 1000000.0 && pz.abs() <= 1000000.0) { return false }
+    let forward = dot(fx, fy, fz, fx, fy, fz)
+    let up = dot(ux, uy, uz, ux, uy, uz)
+    forward >= 0.9 && forward <= 1.1 && up >= 0.9 && up <= 1.1 &&
+        dot(fx, fy, fz, ux, uy, uz).abs() < 0.1
+}
+
+@export("la_view_hold_turned")
+pub fn la_view_hold_turned(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+                           cosine: f32) -> bool {
+    turned(ax, ay, az, bx, by, bz, cosine)
+}
+
+priv fn turned(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cosine: f32) -> bool {
+    let scale = dot(ax, ay, az, ax, ay, az) * dot(bx, by, bz, bx, by, bz)
+    dot(ax, ay, az, bx, by, bz) < cosine * scale.sqrt()
+}
+
+@export("la_view_hold_map_deadline")
+pub fn la_view_hold_map_deadline(now_ns: i64, previous_ns: i64, decision: u32) -> i64 {
+    let period: i64 = 33333333
+    if decision == 7 && now_ns - previous_ns < period { previous_ns + period } else { now_ns + period }
+}
+
+priv fn positioned(a: [f32]) -> bool {
+    valid_camera(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8])
+}
+
+priv fn rotated(a: [f32], b: [f32], cosine: f32) -> bool {
+    turned(a[3], a[4], a[5], b[3], b[4], b[5], cosine) ||
+        turned(a[6], a[7], a[8], b[6], b[7], b[8], cosine)
+}
+
+/// Samples: position, forward, up, brightness. Limits: travel, turn cosine,
+/// still distance, still cosine, brightness ratio. Flags describe changes since capture.
+priv fn decide(a: [f32], b: [f32], limits: [f32], before: u64, now: u64, max_age: u64,
+               have: bool, cut: bool, world: bool, clock_jump: bool, weather: bool) -> u32 {
+    if !have || !positioned(a) || !positioned(b) { return 1 }
+    if cut || now < before { return 2 }
+    if world { return 3 }
+    if clock_jump || weather { return 4 }
+    if a[9] >= 0.0 && b[9] >= 0.0 {
+        let old_light = a[9] + 0.01
+        let new_light = b[9] + 0.01
+        if new_light > old_light * limits[4] || old_light > new_light * limits[4] { return 4 }
+    }
+    let x = b[0] - a[0]
+    let y = b[1] - a[1]
+    let z = b[2] - a[2]
+    let travel = dot(x, y, z, x, y, z)
+    if travel > limits[0] * limits[0] { return 5 }
+    if rotated(a, b, limits[1]) { return 6 }
+    if now - before >= max_age && (travel > limits[2] * limits[2] || rotated(a, b, limits[3])) { return 7 }
+    0
+}
+
+priv fn sample_decision(a: [f32], b: [f32], age: u64) -> u32 {
+    let limits: [f32; 5] = [8.0, 0.93969262, 0.05, 0.99996192, 1.5]
+    decide(a, b, limits, 0, age, 66, true, false, false, false, false)
+}
+
+test "view hold lighting floor and motion deadbands" {
+    let a: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+    let b = a
+    b[9] = 0.005
+    assert sample_decision(a, b, 10000) == 0
+    b[9] = 0.0051
+    assert sample_decision(a, b, 0) == 4 && sample_decision(b, a, 0) == 4
+    b[9] = f32.NAN
+    b[0] = 0.05
+    assert sample_decision(a, b, 66) == 0
+    b[0] = 0.051
+    assert sample_decision(a, b, 65) == 0 && sample_decision(a, b, 66) == 7
+    b[0] = 8.0
+    assert sample_decision(a, b, 0) == 0
+    b[0] = 8.001
+    assert sample_decision(a, b, 66) == 5
+    b[0] = 0.0
+    b[6] = 0.008
+    assert sample_decision(a, b, 66) == 0
+    b[6] = 0.009
+    assert sample_decision(a, b, 66) == 7
+    b[6] = 0.0
+    b[3] = 0.35
+    b[5] = 0.94
+    assert sample_decision(a, b, 0) == 6
+    b[3] = f32.NAN
+    assert sample_decision(a, b, 0) == 1
+}
+
+test "minimap age preserves cadence only within one period" {
+    assert la_view_hold_map_deadline(33333342, 10, 7) == 33333343
+    assert la_view_hold_map_deadline(33333343, 10, 7) == 66666676
+    assert la_view_hold_map_deadline(11, 10, 6) == 33333344
+}

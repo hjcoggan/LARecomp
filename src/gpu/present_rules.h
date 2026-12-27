@@ -3,7 +3,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu {
 
@@ -69,14 +74,32 @@ class PresentPacingAttempt {
 
 constexpr bool CanSchedulePresents(bool capture, bool fsr, bool dlss, bool xess_proxy, bool xell_blocks,
                                    bool presenting) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_present_can_schedule(uint32_t(capture) | (uint32_t(fsr) << 1) |
+                                   (uint32_t(dlss) << 2) | (uint32_t(xess_proxy) << 3) |
+                                   (uint32_t(xell_blocks) << 4) | (uint32_t(presenting) << 5));
+  }
+#endif
   return capture && presenting && !fsr && !dlss && !xess_proxy && !xell_blocks;
 }
 
 constexpr bool WaitForXellBeforeGeneration(bool enabled, bool blocks, bool handover_paced) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_present_wait_for_xell(uint32_t(enabled) | (uint32_t(blocks) << 1) |
+                                     (uint32_t(handover_paced) << 2));
+  }
+#endif
   return enabled || blocks || handover_paced;
 }
 
 constexpr PresentTopology ClassifyPresentTopology(uint64_t render_luid, uint64_t output_luid) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return PresentTopology(la_present_classify_topology(render_luid, output_luid));
+  }
+#endif
   if (!render_luid || !output_luid) {
     return PresentTopology::kUnknown;
   }
@@ -95,6 +118,17 @@ struct PresentPolicy {
 };
 
 constexpr PresentPath ChoosePresentPath(PresentTopology topology, const PresentPolicy& policy) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    const uint32_t flags = uint32_t(policy.d3d12) | (uint32_t(policy.enabled) << 1) |
+                           (uint32_t(policy.vsync) << 2) | (uint32_t(policy.present_wait) << 3) |
+                           (uint32_t(policy.frame_generation) << 4) |
+                           (uint32_t(policy.capture_frame) << 5) |
+                           (uint32_t(policy.dxgi_nowait_test) << 6) |
+                           (uint32_t(policy.xell_paced) << 7);
+    return PresentPath(la_present_choose_path(uint32_t(topology), flags));
+  }
+#endif
   if (policy.frame_generation) {
     return PresentPath::kDefault;
   }
@@ -114,7 +148,14 @@ constexpr PresentPath ChoosePresentPath(PresentTopology topology, const PresentP
   return policy.capture_frame ? PresentPath::kDefault : PresentPath::kVulkanTryAcquire;
 }
 
-constexpr unsigned XellPresentInterval(bool vsync) { return vsync ? 1 : 0; }
+constexpr unsigned XellPresentInterval(bool vsync) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_present_xell_interval(vsync);
+  }
+#endif
+  return vsync ? 1 : 0;
+}
 
 // VkResult values are checked against the Vulkan headers in the backend.
 inline constexpr int32_t kVkNotReady = 1;

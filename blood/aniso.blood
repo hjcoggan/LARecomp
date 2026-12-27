@@ -1,0 +1,95 @@
+/// Surface anisotropic filtering and sampler LOD bias, matching aniso_rules.h.
+namespace aniso
+
+/// Bits 0..3: surface pixel fetch, bound 2D, resolve product, depth format.
+priv fn surface_sample(flags: u32) -> bool {
+    (flags & 15) == 3
+}
+
+/// Bits 0..4: surface sample, base map, linear mag, linear min, linear mip.
+priv fn eligible(flags: u32, mip_min: u32, mip_max: u32) -> bool {
+    (flags & 31) == 29 && mip_max > mip_min
+}
+
+@export("la_aniso_is_post_ps")
+pub fn la_aniso_is_post_ps(ps: u64) -> bool {
+    ps == 0xF43F1D5258D0F6EF || ps == 0x2B02DF417CD9A6C5 ||
+        ps == 0x3CEC0BB4CCD2BBBE || ps == 0xDBC24CB4570716CE ||
+        ps == 0x6E8A8DC8F30D9F3C || ps == 0x58CFC48EC906D6E7 ||
+        ps == 0xC59DD1CDC115B6A8 || ps == 0xBF2ABD24C5329903 ||
+        ps == 0x80ED62377E87264A || ps == 0x45966E8850FF24B3
+}
+
+/// Bits 0..2: material phase, UI, post.
+@export("la_aniso_surface_fetch_mask")
+pub fn la_aniso_surface_fetch_mask(pixel_fetch_mask: u32, flags: u32) -> u32 {
+    if (flags & 7) == 1 { return pixel_fetch_mask }
+    0
+}
+
+@export("la_aniso_effective")
+pub fn la_aniso_effective(override_level: i32, eligible: bool, game_level: u32) -> u32 {
+    if override_level >= 0 && eligible { return override_level.to_u32() }
+    game_level
+}
+
+@export("la_aniso_max_anisotropy")
+pub fn la_aniso_max_anisotropy(level: u32) -> u32 {
+    if level == 0 || level > 32 { return 1 }
+    1u32 << (level - 1)
+}
+
+@export("la_aniso_lod_bias_units")
+pub fn la_aniso_lod_bias_units(guest_bias: i32, extra_bias: i32) -> i32 {
+    if extra_bias < -128 { return guest_bias - 128 }
+    if extra_bias > 127 { return guest_bias + 127 }
+    guest_bias + extra_bias
+}
+
+@export("la_aniso_effective_lod_bias")
+pub fn la_aniso_effective_lod_bias(bias_units: i32, limit: f32) -> f32 {
+    let bias = bias_units.to_f32() * (1.0 / 32.0)
+    if bias < -limit { return -limit }
+    if bias > limit { return limit }
+    bias
+}
+
+@export("la_aniso_lod_bias_key")
+pub fn la_aniso_lod_bias_key(bias: f32) -> u32 {
+    bias.to_bits()
+}
+
+test "only surface 2D textures with trilinear mip chains qualify" {
+    for flags in 0u32..32 {
+        assert surface_sample(flags) == (flags == 3 || flags == 19)
+        assert eligible(flags, 1, 2) == (flags == 29)
+    }
+    assert !eligible(29, 2, 2)
+    assert !eligible(29, 2, 1)
+}
+
+test "post shaders and UI do not contribute surface fetches" {
+    assert la_aniso_is_post_ps(0xF43F1D5258D0F6EF)
+    assert !la_aniso_is_post_ps(0)
+    assert la_aniso_surface_fetch_mask(9, 1) == 9
+    assert la_aniso_surface_fetch_mask(9, 3) == 0
+    assert la_aniso_surface_fetch_mask(9, 5) == 0
+}
+
+test "game levels and bounded anisotropy shifts" {
+    assert la_aniso_effective(-1, true, 3) == 3
+    assert la_aniso_effective(5, false, 3) == 3
+    assert la_aniso_effective(0, true, 3) == 0
+    assert la_aniso_max_anisotropy(0) == 1
+    assert la_aniso_max_anisotropy(5) == 16
+    assert la_aniso_max_anisotropy(32) == 0x80000000
+    assert la_aniso_max_anisotropy(33) == 1
+}
+
+test "signed scene bias and exact device limits" {
+    assert la_aniso_lod_bias_units(2, -129) == -126
+    assert la_aniso_lod_bias_units(2, 128) == 129
+    assert la_aniso_effective_lod_bias(1, 1.0) == 0.03125
+    assert la_aniso_effective_lod_bias(-1, 0.01) == -0.01
+    assert la_aniso_lod_bias_key(la_aniso_effective_lod_bias(-1, 0.0)) == 0x80000000
+}

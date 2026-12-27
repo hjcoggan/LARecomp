@@ -1,0 +1,80 @@
+/// Present scheduling and path selection, matching present_rules.h.
+namespace present_rules
+
+/// Bits 0..5: capture, FSR, DLSS, XeSS proxy, XeLL blocks, presenting.
+@export("la_present_can_schedule")
+pub fn la_present_can_schedule(flags: u32) -> bool {
+    (flags & 63) == 33
+}
+
+/// Bits 0..2: enabled, blocks, handover paced.
+@export("la_present_wait_for_xell")
+pub fn la_present_wait_for_xell(flags: u32) -> bool {
+    (flags & 7) != 0
+}
+
+/// Topologies: unknown, same adapter, cross adapter.
+@export("la_present_classify_topology")
+pub fn la_present_classify_topology(render_luid: u64, output_luid: u64) -> u32 {
+    if render_luid == 0 || output_luid == 0 { return 0 }
+    if render_luid == output_luid { return 1 }
+    2
+}
+
+/// Bits 0..7: D3D12, enabled, VSync, present wait, frame generation,
+/// capture frame, DXGI nowait test, XeLL paced.
+@export("la_present_choose_path")
+pub fn la_present_choose_path(topology: u32, policy_flags: u32) -> u32 {
+    if (policy_flags & 16) != 0 { return 0 }
+    let d3d12 = (policy_flags & 1) != 0
+    if d3d12 && (policy_flags & 128) != 0 { return 3 }
+    if d3d12 && (policy_flags & 64) != 0 { return 1 }
+    if topology != 2 || (policy_flags & 14) != 2 { return 0 }
+    if d3d12 { return 1 }
+    if (policy_flags & 32) != 0 { return 0 }
+    2
+}
+
+@export("la_present_xell_interval")
+pub fn la_present_xell_interval(vsync: bool) -> u32 {
+    if vsync { return 1 }
+    0
+}
+
+test "capture schedules only while presenting without blockers" {
+    for flags in 0u32..64 {
+        assert la_present_can_schedule(flags) == (flags == 33)
+    }
+}
+
+test "any XeLL pacing source requires a wait" {
+    for flags in 0u32..8 {
+        assert la_present_wait_for_xell(flags) == (flags != 0)
+    }
+    assert la_present_xell_interval(false) == 0
+    assert la_present_xell_interval(true) == 1
+}
+
+test "both adapter identifiers must be known and compared at full width" {
+    assert la_present_classify_topology(0, 0) == 0
+    assert la_present_classify_topology(0, 1) == 0
+    assert la_present_classify_topology(1, 0) == 0
+    assert la_present_classify_topology(0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF) == 1
+    assert la_present_classify_topology(1, 0x8000000000000001) == 2
+}
+
+test "present paths across all topologies and policies" {
+    for topology in 0u32..3 {
+        for flags in 0u32..256 {
+            let path = la_present_choose_path(topology, flags)
+            let cross = topology == 2 && (flags & 2) != 0 && (flags & 12) == 0
+            let xell = (flags & 145) == 129
+            let dxgi = (flags & 145) == 1 && (cross || (flags & 64) != 0)
+            let vulkan = (flags & 49) == 0 && cross
+            assert (path == 3) == xell
+            assert (path == 1) == dxgi
+            assert (path == 2) == vulkan
+            assert (path == 0) == (!xell && !dxgi && !vulkan)
+        }
+    }
+}

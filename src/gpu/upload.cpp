@@ -8,9 +8,6 @@
 #include <atomic>
 #include "upload.h"
 
-#include "cpu_timing.h"
-#include "render_cpu.h"
-
 #include <format>
 #include <string>
 
@@ -20,18 +17,6 @@
 #include "vram_budget.h"
 
 namespace mcla::gpu {
-
-namespace {
-
-constexpr bool IsPowerOfTwo(uint64_t v) {
-  return v != 0 && (v & (v - 1)) == 0;
-}
-
-constexpr uint64_t AlignUp(uint64_t v, uint64_t alignment) {
-  return (v + alignment - 1) & ~(alignment - 1);
-}
-
-}  // namespace
 
 UploadRing::~UploadRing() {
   Shutdown();
@@ -182,34 +167,8 @@ void UploadRing::DestroyChunk(Chunk& chunk) {
   chunk.buffer.reset();
 }
 
-UploadSpan UploadRing::AllocateFromChunk(Chunk& chunk, uint64_t size, uint64_t alignment) {
-  uint64_t offset;
-  if (!chunk.buffer || !chunk.cpu ||
-      !render_cpu::ReserveUpload(chunk.used, chunk.size, size, alignment, offset)) {
-    return {};
-  }
-  return {chunk.buffer.get(), offset, chunk.cpu + offset, size, chunk.device_address + offset};
-}
-
-UploadSpan UploadRing::TryAllocateCurrent(uint32_t slot, uint64_t size, uint64_t alignment) {
-  const cpu_timing::Scope cpu_scope(cpu_timing::Section::kUploadRing);
-  if (!device_ || slot >= kFramesInFlight || size == 0 ||
-      !IsPowerOfTwo(alignment) || alignment > kChunkSize) {
-    return {};
-  }
-  Slot& s = slots_[slot];
-  if (s.current >= s.chunks.size()) {
-    return {};
-  }
-  return AllocateFromChunk(s.chunks[s.current], size, alignment);
-}
-
-UploadSpan UploadRing::Allocate(uint32_t slot, uint64_t size, uint64_t alignment) {
-  const cpu_timing::Scope cpu_scope(cpu_timing::Section::kUploadRing);
-  if (!device_ || slot >= kFramesInFlight) {
-    return {};
-  }
-  if (size == 0 || !IsPowerOfTwo(alignment) || alignment > kChunkSize) {
+UploadSpan UploadRing::AllocateSlow(uint32_t slot, uint64_t size, uint64_t alignment) {
+  if (size == 0 || !ValidAlignment(alignment)) {
     // Can repeat every frame while the cause lasts: the first 8 are logged.
     static std::atomic<uint32_t> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -228,13 +187,6 @@ UploadSpan UploadRing::Allocate(uint32_t slot, uint64_t size, uint64_t alignment
     s.oversized.push_back(std::move(chunk));
     Chunk& c = s.oversized.back();
     return {c.buffer.get(), 0, c.cpu, size, c.device_address};
-  }
-
-  while (s.current < s.chunks.size()) {
-    if (const UploadSpan span = AllocateFromChunk(s.chunks[s.current], size, alignment)) {
-      return span;
-    }
-    ++s.current;
   }
 
   Chunk chunk;

@@ -23,6 +23,11 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 namespace mcla::gpu::aniso {
 
@@ -72,6 +77,11 @@ constexpr bool SurfaceSample(bool surface_pixel_fetch, bool bound_2d, bool from_
 
 // Guest downsample, exposure and bloom shaders can run in the scene phase.
 constexpr bool IsPostPixelShader(uint64_t ps) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_aniso_is_post_ps(ps);
+  }
+#endif
   switch (ps) {
     case 0xF43F1D5258D0F6EFull:  // Half-size downsample.
     case 0x2B02DF417CD9A6C5ull:  // Quarter-size downsample.
@@ -90,6 +100,12 @@ constexpr bool IsPostPixelShader(uint64_t ps) {
 }
 
 constexpr uint32_t SurfaceFetchMask(uint32_t pixel_fetch_mask, bool material_phase, bool ui, bool post) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_aniso_surface_fetch_mask(
+        pixel_fetch_mask, uint32_t(material_phase) | (uint32_t(ui) << 1) | (uint32_t(post) << 2));
+  }
+#endif
   return material_phase && !ui && !post ? pixel_fetch_mask : 0;
 }
 
@@ -101,27 +117,52 @@ constexpr bool Eligible(bool surface_sample, uint32_t mip_min, uint32_t mip_max,
 
 // The level a sampler is made with: `override_` (a level, or kGame) for an eligible sampler, the game's own `game_level` for any other.
 constexpr uint32_t Effective(int32_t override_, bool eligible, uint32_t game_level) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_aniso_effective(override_, eligible, game_level);
+  }
+#endif
   return override_ >= 0 && eligible ? uint32_t(override_) : game_level;
 }
 
 // The host's maximum anisotropy: 1 for off and for 1:1, then 2, 4, 8, 16.
 constexpr uint32_t MaxAnisotropy(uint32_t level) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_aniso_max_anisotropy(level);
+  }
+#endif
   return level == 0 ? 1u : (1u << (level - 1));
 }
 
 // Combine the guest bias and the signed 8-bit scene bias in 1/32 mip levels.
 constexpr int32_t LodBiasUnits(int32_t guest_bias, int32_t extra_bias) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_aniso_lod_bias_units(guest_bias, extra_bias);
+  }
+#endif
   return guest_bias + std::clamp(extra_bias, -128, 127);
 }
 
 // Vulkan can report a limit between two guest bias steps. Keep the exact
 // device limit when it binds, and leave every in-range bias on the guest grid.
 constexpr float EffectiveLodBias(int32_t bias_units, float limit) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_aniso_effective_lod_bias(bias_units, limit);
+  }
+#endif
   return std::clamp(float(bias_units) * (1.0f / 32.0f), -limit, limit);
 }
 
 // Key the float written to the native description, including fractional limits.
 constexpr uint32_t LodBiasKey(float bias) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_aniso_lod_bias_key(bias);
+  }
+#endif
   return std::bit_cast<uint32_t>(bias);
 }
 

@@ -742,6 +742,7 @@ class Scene {
   std::array<FetchMemo, kFetchMemoWays * kFetchMemoSets> fetch_memo_{};
   uint64_t fetch_memo_clock_ = 0;
   bool fetch_memo_raw_ = true;
+  bool watch_active_ = false;
   bool batch_constant_banks_ = true;
   // The entry each fetch slot used last (reblue's
   // SamplerSlotCache): a slot whose fetch constant repeats skips the hash and

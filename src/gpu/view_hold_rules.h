@@ -5,6 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace mcla::gpu::view_hold {
 
 using Vec3 = std::array<float, 3>;
@@ -39,6 +43,11 @@ inline float Dot(const Vec3& a, const Vec3& b) {
 }
 
 inline bool Positioned(const Camera& camera) {
+#ifdef LARECOMP_BLOOD
+  return la_view_hold_positioned(camera.position[0], camera.position[1], camera.position[2],
+                                 camera.forward[0], camera.forward[1], camera.forward[2],
+                                 camera.up[0], camera.up[1], camera.up[2]);
+#else
   for (float v : camera.position) {
     if (!(std::abs(v) <= 1.0e6f)) return false;
   }
@@ -46,10 +55,15 @@ inline bool Positioned(const Camera& camera) {
   const float up = Dot(camera.up, camera.up);
   return forward >= 0.9f && forward <= 1.1f && up >= 0.9f && up <= 1.1f &&
          std::abs(Dot(camera.forward, camera.up)) < 0.1f;
+#endif
 }
 
 inline bool Turned(const Vec3& a, const Vec3& b, float cosine) {
+#ifdef LARECOMP_BLOOD
+  return la_view_hold_turned(a[0], a[1], a[2], b[0], b[1], b[2], cosine);
+#else
   return Dot(a, b) < cosine * std::sqrt(Dot(a, a) * Dot(b, b));
+#endif
 }
 
 enum class Decision : uint8_t { kHold, kMissing, kCut, kWorld, kLight, kTravel, kTurn, kAge };
@@ -153,10 +167,14 @@ inline Decision DecideMap(const MapSample& capture, const MapSample& now,
 }
 
 inline int64_t MapDeadline(const MapSample& now, int64_t previous, Decision decision) {
+#ifdef LARECOMP_BLOOD
+  return la_view_hold_map_deadline(now.time_ns, previous, uint32_t(decision));
+#else
   if (decision == Decision::kAge && now.time_ns - previous < kMapPeriodNs) {
     return previous + kMapPeriodNs;
   }
   return now.time_ns + kMapPeriodNs;
+#endif
 }
 
 }  // namespace mcla::gpu::view_hold

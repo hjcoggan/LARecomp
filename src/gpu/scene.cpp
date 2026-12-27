@@ -927,6 +927,7 @@ void Scene::BeginFrame(plume::RenderCommandList* list, uint32_t slot) {
     if (!capture_reflhit) gbuffer_->ReleaseCaptureReflectionFallback();
   }
   watch::BeginFrame(frame_serial_);
+  watch_active_ = watch::Active();  // Configured at renderer startup, stable across the frame.
   scene_noise::SetCountHeld(larecomp::settings::mcla_gpu_noise_held.Get());  // a held scene's noise keeps counting (scene_noise.h NoiseIndex)
   if (scene_noise::BeginFrame()) {
     REXLOG_INFO("[gpu] scene noise: the first guest frame of a scene carries update {} (renderer frame {}): the noise follows the scene's updates from here", scene_noise::CurrentUpdate(), frame_serial_);
@@ -3115,7 +3116,7 @@ void Scene::FillTextureTables(const DrawView& view, uint32_t fetch_mask, uint32_
       }
     }
     if (hit) {
-      if (hit->is_texture && watch::Active()) {
+      if (hit->is_texture && watch_active_) {
         if (raw_fetch_keys && !victim) {
           view.FetchGroup(slot, dwords);
         }
@@ -3172,7 +3173,7 @@ void Scene::FillTextureTables(const DrawView& view, uint32_t fetch_mask, uint32_
                                 fetch.key.format == uint32_t(xe::TextureFormat::k_24_8_FLOAT);
       const bool surface_sample = aniso::SurfaceSample(surface_pixel_fetch, bound_2d, bound.from_product, depth_format);
       fresh.sampler = samplers_->Get(dwords, mip_min, mip_max, surface_sample, bias, bound.linear_filter);
-      if (watch::Active() && watch::TouchesKey(fetch.key)) {
+      if (watch_active_ && watch::TouchesKey(fetch.key)) {
         watch::Log(std::format("fetch s{} ps {:016x} {} -> texture slot {}{}{}", slot,
                                watch::CurrentPs(), fetch.key.Describe(), bound.slot,
                                bound.from_product ? " (product or resolve memory)" : "",
@@ -4006,8 +4007,10 @@ Scene::Skip Scene::Record(PreparedDraw& d, const DrawRecord& r, plume::RenderCom
   const Scale target_scale =
       d.key.color_count ? colors[0]->scale : (depth ? depth->scale : Scale{});
   bool scales_agree = !depth || depth->scale == target_scale;
+  bool samples_agree = !depth || depth->host_samples == d.key.sample_count;
   for (uint32_t i = 0; i < d.key.color_count; ++i) {
     scales_agree &= colors[i]->scale == target_scale;
+    samples_agree &= colors[i]->host_samples == d.key.sample_count;
   }
   if (!scales_agree) {
     // Log every colour target and its scale for a draw with incompatible target scales.
@@ -4026,10 +4029,6 @@ Scene::Skip Scene::Record(PreparedDraw& d, const DrawRecord& r, plume::RenderCom
   // And one sample count on the host, the one the pipeline was made for: a
   // framebuffer cannot mix them (the rule gives colour and depth of a
   // screen image the same).
-  bool samples_agree = !depth || depth->host_samples == d.key.sample_count;
-  for (uint32_t i = 0; i < d.key.color_count; ++i) {
-    samples_agree &= colors[i]->host_samples == d.key.sample_count;
-  }
   if (!samples_agree) {
     const EdramTargets::Target* first = d.key.color_count ? colors[0] : depth;
     *detail = std::format("targets of different host samples (pitch {}): {} with {}, {} with {}, "
