@@ -1,0 +1,54 @@
+/// Hitch logging and cadence thresholds, matching hitch_rules.h.
+namespace hitch_rules
+
+@export("la_hitch_rate_allow")
+pub fn la_hitch_rate_allow(
+    now_ms: u64, mut window_ms: u64, mut lines: u32, mut suppressed: u64
+) -> bool {
+    if std.u64.wrapping_sub(now_ms, window_ms) >= 1000 {
+        window_ms = now_ms
+        lines = 0
+    }
+    if lines == 8 {
+        suppressed = std.u64.wrapping_add(suppressed, 1)
+        return false
+    }
+    lines = std.u32.wrapping_add(lines, 1)
+    true
+}
+
+@export("la_hitch_is_hitch")
+pub fn la_hitch_is_hitch(ms: f64, count: u32, median_ms: f64) -> bool {
+    ms > 0.0 && (ms > 50.0 || (count >= 8 && ms > 2.0 * median_ms))
+}
+
+test "eight lines per second and suppression survives a window reset" {
+    let window = 0u64
+    let lines = 0u32
+    let suppressed = 0u64
+    for i in 0u32..8 {
+        assert la_hitch_rate_allow(999, mut window, mut lines, mut suppressed)
+        assert lines == i + 1
+    }
+    assert !la_hitch_rate_allow(999, mut window, mut lines, mut suppressed)
+    assert la_hitch_rate_allow(1000, mut window, mut lines, mut suppressed)
+    assert window == 1000 && lines == 1 && suppressed == 1
+}
+
+test "elapsed time wraps across the clock boundary" {
+    let window = 0xffffffffffffffffu64
+    let lines = 8u32
+    let suppressed = 0xffffffffffffffffu64
+    assert !la_hitch_rate_allow(998, mut window, mut lines, mut suppressed)
+    assert suppressed == 0
+    assert la_hitch_rate_allow(999, mut window, mut lines, mut suppressed)
+    assert window == 999 && lines == 1
+}
+
+test "strict thresholds use the previous eight or more samples" {
+    assert !la_hitch_is_hitch(0.0, 8, -1.0)
+    assert !la_hitch_is_hitch(50.0, 7, 10.0)
+    assert la_hitch_is_hitch(50.1, 0, 0.0)
+    assert !la_hitch_is_hitch(20.0, 8, 10.0)
+    assert la_hitch_is_hitch(20.1, 8, 10.0)
+}

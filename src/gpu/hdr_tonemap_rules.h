@@ -7,6 +7,11 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <type_traits>
+
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
 
 #include "shaderpack/variant_chain.h"
 #include "shaderpack/variant_pack_format.h"
@@ -22,6 +27,11 @@ inline constexpr uint64_t kFogToneMap = 0x3CBEFE8CCD0B259Eull;
 inline constexpr uint64_t kPoliceToneMap = 0x8CD1E132C87ED1ABull;
 inline constexpr size_t kToneViewCount = 3;
 constexpr size_t ToneViewIndex(uint64_t shader) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_hdr_tone_view_index(shader);
+  }
+#endif
   return shader == kNormalToneMap ? 0 : shader == kFogToneMap ? 1 :
          shader == kPoliceToneMap ? 2 : kToneViewCount;
 }
@@ -29,6 +39,11 @@ constexpr size_t ToneViewIndex(uint64_t shader) {
 // The original HDR scene covered only the normal view. Special views keep
 // their old fallback until the pipeline actually drawing a new curve is ready.
 constexpr bool HdrToneMapView(uint64_t shader, uint32_t drawn_word) {
+#ifdef LARECOMP_BLOOD
+  if (!std::is_constant_evaluated()) {
+    return la_hdr_tone_map_view(shader, drawn_word);
+  }
+#endif
   namespace sp = larecomp::shaderpack;
   return (shader != kFogToneMap && shader != kPoliceToneMap) ||
          sp::chain::HasFeature(drawn_word, sp::kFeatureToneCurve);
@@ -98,13 +113,18 @@ inline bool ToneDrawParametersFromBank(uint32_t registers, std::span<const uint8
 // The game scales adapted luminance by the draw's brightness before its
 // extended Reinhard curve. The new curves still receive the adapted input.
 inline bool GameCurveMidGrey(double white_squared, double* grey, double brightness = 1.0) {
-  if (!std::isfinite(white_squared) || white_squared <= 0.0 || !grey ||
+  if (!grey) return false;
+#ifdef LARECOMP_BLOOD
+  return la_hdr_game_curve_mid_grey(white_squared, brightness, grey);
+#else
+  if (!std::isfinite(white_squared) || white_squared <= 0.0 ||
       !std::isfinite(brightness) || brightness <= 0.0) return false;
   const double input = 0.18 * brightness;
   const double value = input * (1.0 + input / white_squared) / (1.0 + input);
   if (!std::isfinite(value)) return false;
   *grey = value;
   return true;
+#endif
 }
 
 // The GT7 curve is evaluated in 100-nit units. Calibrate its input once per

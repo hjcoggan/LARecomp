@@ -5,6 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace mcla::gpu::hitch {
 
 class Cadence {
@@ -13,7 +17,12 @@ class Cadence {
 
   bool Observe(double ms) {
     if (ms <= 0.0) return false;
-    const bool hitch = ms > 50.0 || (count_ >= 8 && ms > 2.0 * median_ms_);
+    const bool hitch =
+#ifdef LARECOMP_BLOOD
+        la_hitch_is_hitch(ms, static_cast<uint32_t>(count_), median_ms_);
+#else
+        ms > 50.0 || (count_ >= 8 && ms > 2.0 * median_ms_);
+#endif
     samples_[next_] = ms;
     next_ = (next_ + 1) % samples_.size();
     count_ = std::min(count_ + 1, samples_.size());
@@ -39,6 +48,9 @@ class Cadence {
 class RateLimit {
  public:
   bool Allow(uint64_t now_ms) {
+#ifdef LARECOMP_BLOOD
+    return la_hitch_rate_allow(now_ms, &window_ms_, &lines_, &suppressed_);
+#else
     if (now_ms - window_ms_ >= 1000) {
       window_ms_ = now_ms;
       lines_ = 0;
@@ -49,6 +61,7 @@ class RateLimit {
     }
     ++lines_;
     return true;
+#endif
   }
 
   uint64_t TakeSuppressed() {

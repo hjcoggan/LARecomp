@@ -1,0 +1,51 @@
+/// HDR view selection and calibration, matching hdr_tonemap_rules.h.
+namespace hdr_tonemap_rules
+
+@export("la_hdr_tone_view_index")
+pub fn la_hdr_tone_view_index(shader: u64) -> u32 {
+    if shader == 0xbc5f0eed0a746dea { return 0 }
+    if shader == 0x3cbefe8ccd0b259e { return 1 }
+    if shader == 0x8cd1e132c87ed1ab { return 2 }
+    3
+}
+
+/// The low bit selects the spec variant. Tone curve is feature 17.
+@export("la_hdr_tone_map_view")
+pub fn la_hdr_tone_map_view(shader: u64, drawn_word: u32) -> bool {
+    let view = la_hdr_tone_view_index(shader)
+    (view != 1 && view != 2) || ((drawn_word >> 1) & (1 << 17)) != 0
+}
+
+priv fn finite(value: f64) -> bool {
+    (value.to_bits() & 0x7ff0000000000000) != 0x7ff0000000000000
+}
+
+@export("la_hdr_game_curve_mid_grey")
+pub fn la_hdr_game_curve_mid_grey(white_squared: f64, brightness: f64, mut out_grey: f64) -> bool {
+    if !finite(white_squared) || white_squared <= 0.0 || !finite(brightness) || brightness <= 0.0 { return false }
+    let input: f64 = 0.18 * brightness
+    let value = input * (1.0 + input / white_squared) / (1.0 + input)
+    if !finite(value) { return false }
+    out_grey = value
+    true
+}
+
+test "special views wait for the drawn tone curve" {
+    assert la_hdr_tone_view_index(0xbc5f0eed0a746dea) == 0
+    assert la_hdr_tone_view_index(0x3cbefe8ccd0b259e) == 1
+    assert la_hdr_tone_view_index(0x8cd1e132c87ed1ab) == 2
+    assert la_hdr_tone_view_index(0) == 3
+    assert la_hdr_tone_map_view(0, 0)
+    assert !la_hdr_tone_map_view(0x3cbefe8ccd0b259e, 0x20001)
+    assert la_hdr_tone_map_view(0x8cd1e132c87ed1ab, 0x40001)
+}
+
+test "mid grey preserves the output on failure" {
+    let grey: f64 = 0.0
+    assert la_hdr_game_curve_mid_grey(1.0, 1.0, mut grey)
+    assert grey == 0.18
+    assert !la_hdr_game_curve_mid_grey(0.0, 1.0, mut grey)
+    assert !la_hdr_game_curve_mid_grey(1.0, f64.from_bits(0x7ff0000000000000), mut grey)
+    assert !la_hdr_game_curve_mid_grey(f64.from_bits(1), 1.0, mut grey)
+    assert grey == 0.18
+}
