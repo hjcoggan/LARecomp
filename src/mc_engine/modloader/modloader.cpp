@@ -56,6 +56,7 @@
 #include "picture_dict.h"
 #include "placement_repair.h"
 #include "read_failures.h"
+#include "resource_read.h"
 #include "mc_engine/ui/mod_file_toast.h"
 #include "rim_names.h"
 #include "rim_shop.h"
@@ -6164,7 +6165,7 @@ void BuildModArchivesEnabled() {
 
         std::error_code read_ec;
         const auto size = std::filesystem::file_size(file.source, read_ec);
-        if (read_ec || size == 0 || size > 0x3FFFFFFFull) {
+        if (read_ec || size == 0 || size > kMaxRawFileSize) {
             LARECOMP_APP_ERROR("[mods] {}/files/{}: cannot read", file.mod_name,
                                file.archive_path);
             continue;
@@ -6265,13 +6266,8 @@ void BuildModArchivesEnabled() {
             continue;
         }
 
-        std::vector<uint8_t> bytes;
-        {
-            std::ifstream input(file.source, std::ios::binary);
-            bytes.assign(std::istreambuf_iterator<char>(input),
-                         std::istreambuf_iterator<char>());
-        }
-        if (bytes.size() != static_cast<size_t>(size)) {
+        auto bytes = ReadModResource(file.source, size);
+        if (bytes.empty()) {
             LARECOMP_APP_ERROR("[mods] {}/files/{}: cannot read", file.mod_name,
                                file.archive_path);
             continue;
