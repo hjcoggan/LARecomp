@@ -25,9 +25,11 @@
 //    Newton step in double;
 //  - memory is read and written in the same order as the original (the speed pass feeds itself
 //    through the samples in memory, the forward pass through the totals at +5032 / +5036 / +5356).
-// The fused operations need FMA3 (every x86 CPU since 2013): callers check Fma3Available() and
-// leave the call to the recompiled function otherwise. Nothing here knows the rest of the program
-// (the standard library and the x86 intrinsics only), so race_line_test.cpp compiles it alone.
+// The fused operations need FMA3 (every x86 CPU since 2013) or ARMv8-A's fused multiply-add and
+// square root (baseline AArch64 hardware): callers check Fma3Available() (always true on AArch64)
+// and leave the call to the recompiled function otherwise. On AArch64 the hardware operations
+// (fmadd / fsqrt) are IEEE-754 identical to the x86 SSE ones. Nothing here knows the rest of the
+// program (the standard library and, on x86, the intrinsics only), so race_line_test.cpp compiles it alone.
 //
 // Both functions take the guest memory base and guest addresses (r3 = the planner's tuning block, r4 = the
 // vehicle's tuning block, r5 = the path) and read only: the tuning blocks, the path, the constants in the
@@ -46,10 +48,23 @@
 #define RL_HAS_X86 0
 #endif
 
+// AArch64 Linux: fused multiply-add and square root are baseline ARMv8 instructions (fmadd / fsqrt).
+#if defined(__aarch64__) && defined(__linux__)
+#define RL_HAS_ARM64 1
+#else
+#define RL_HAS_ARM64 0
+#endif
+
+#define RL_HAS_NATIVE (RL_HAS_X86 || RL_HAS_ARM64)
+
 #if RL_HAS_X86
 #define RL_INL __attribute__((always_inline)) inline                         // plain SSE2 helper
 #define RL_FN __attribute__((target("fma"), always_inline)) inline           // uses the fused instruction
 #define RL_ENTRY __attribute__((target("fma"), noinline))                    // a pass: the caller checks Fma3Available() first
+#elif RL_HAS_ARM64
+#define RL_INL __attribute__((always_inline)) inline                         // plain scalar helper
+#define RL_FN __attribute__((always_inline)) inline                          // uses the fused/root instructions
+#define RL_ENTRY __attribute__((noinline))                                   // a pass
 #endif
 
 namespace race_line {
@@ -129,6 +144,7 @@ inline constexpr uint32_t kPathTime = 5032;     // total predicted time
 inline constexpr uint32_t kPathDist = 5036;     // total distance
 inline constexpr uint32_t kPathWork = 5356;     // samples the forward pass has been through (the job's budget)
 
+#if RL_HAS_NATIVE
 #if RL_HAS_X86
 // FMA3 and the operating system's AVX state: the fused instructions below need both.
 inline bool Fma3Available() {
@@ -150,6 +166,10 @@ inline bool Fma3Available() {
     }();
     return ok;
 }
+#else
+// ARMv8-A has fused multiply-add and square root in baseline hardware and no OS state like AVX to check.
+inline constexpr bool Fma3Available() { return true; }
+#endif
 
 // ------------------------------------------------------------------------------------------ arithmetic
 #if defined(__clang__)
@@ -160,8 +180,22 @@ inline bool Fma3Available() {
 // are, in the recompiled code, a double operation followed by this.
 RL_INL double S(double x) { return static_cast<double>(static_cast<float>(x)); }
 // fused a * b + c in double, one rounding (std::fma of the recompiler)
+#if RL_HAS_X86
 RL_FN double Fma(double a, double b, double c) { return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))); }
 RL_INL double Sqrt(double x) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_set_sd(x), _mm_set_sd(x))); }
+#else
+// std::fma lowers to the AArch64 fmadd instruction (single rounding).
+RL_FN double Fma(double a, double b, double c) { return std::fma(a, b, c); }
+// The IEEE-754 fsqrt instruction. Clang's std::sqrt adds a cold errno-setting library call on the NaN path; the
+// elementwise builtin is the bare instruction (the same result as std::sqrt, without errno).
+RL_INL double Sqrt(double x) {
+#if defined(__clang__) && __has_builtin(__builtin_elementwise_sqrt)
+    return __builtin_elementwise_sqrt(x);
+#else
+    return std::sqrt(x);  // lowers to fsqrt on AArch64 (with the compiler's errno check)
+#endif
+}
+#endif
 // fsel: a >= 0 ? b : c (a NaN selects c)
 RL_INL double Sel(double a, double b, double c) { return a >= 0.0 ? b : c; }
 // frsqrte as the recompiler emulates it: the exact 1/sqrt, rounded to float
@@ -170,7 +204,13 @@ RL_INL double Rsqrte(double x) { return S(1.0 / Sqrt(x)); }
 RL_INL int32_t Ctiwz(double x) {
     if (std::isnan(x)) return INT32_MIN;
     if (x >= 2147483647.0) return INT32_MAX;
+#if RL_HAS_X86
+    // cvttsd2si gives the integer indefinite (INT32_MIN) for -Inf, NaN and values below -2^31.
     return _mm_cvttsd_si32(_mm_set_sd(x));
+#else
+    if (x <= -2147483648.0) return INT32_MIN;
+    return static_cast<int32_t>(x);  // truncates toward zero; range guarded above
+#endif
 }
 // the reciprocal square root with its Newton step (frsqrte; fmul; fmul; fnmsub; fmadd; fmul; frsp),
 // with half = 0.5 and one = 1.0 (kConstDoubleAddr)
@@ -182,10 +222,10 @@ RL_FN double SqrtOfNewton(double x, double half, double one) {
     const double u = Fma(t, yh, y);
     return S(u * x);
 }
-#endif  // RL_HAS_X86
+#endif  // RL_HAS_NATIVE
 
 // ------------------------------------------------------------------------------------------ 8216CBC0
-#if RL_HAS_X86
+#if RL_HAS_NATIVE
 // Backward speed pass (rex_sub_8216CBC0). r3 = planner tuning block, r4 = vehicle tuning block, r5 = path.
 // Returns f1: the sum of the samples' +36 fields divided by (end - 1), as floats, when the path has more than
 // one sample, else 0.0f. Writes the samples' +4 fields (limited by their +8 field and by the planner's caps) and path + 5036.
@@ -496,6 +536,6 @@ RL_ENTRY inline void ForwardPass(uint8_t* base, const Constants& k, uint32_t r1,
         StF(base, r5 + kPathTime, S(f2c * f10c));
     }
 }
-#endif  // RL_HAS_X86
+#endif  // RL_HAS_NATIVE
 
 }  // namespace race_line

@@ -6,6 +6,10 @@
 #include <bit>
 #include <cassert>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace mcla::gpu {
 
 size_t RegionIndex::FindSlot(uint64_t key) const {
@@ -83,6 +87,9 @@ RegionIndex::ChildSummary RegionIndex::SummarizeLeaf(uint32_t idx) const {
   }
   s.min_start = leaf.start[0];
   s.min_id = leaf.id[0];
+#ifdef LARECOMP_BLOOD
+  s.max_end = la_itree_recompute_max_end(leaf.end_inc, kBranch, leaf.count);
+#else
   uint32_t mx = leaf.end_inc[0];
   for (uint32_t i = 1; i < leaf.count; ++i) {
     if (leaf.end_inc[i] > mx) {
@@ -90,6 +97,7 @@ RegionIndex::ChildSummary RegionIndex::SummarizeLeaf(uint32_t idx) const {
     }
   }
   s.max_end = mx;
+#endif
   return s;
 }
 
@@ -101,6 +109,9 @@ RegionIndex::ChildSummary RegionIndex::SummarizeInternal(uint32_t idx) const {
   }
   s.min_start = node.min_start[0];
   s.min_id = node.min_id[0];
+#ifdef LARECOMP_BLOOD
+  s.max_end = la_itree_recompute_max_end(node.max_end, kBranch, node.count);
+#else
   uint32_t mx = node.max_end[0];
   for (uint32_t i = 1; i < node.count; ++i) {
     if (node.max_end[i] > mx) {
@@ -108,6 +119,7 @@ RegionIndex::ChildSummary RegionIndex::SummarizeInternal(uint32_t idx) const {
     }
   }
   s.max_end = mx;
+#endif
   return s;
 }
 

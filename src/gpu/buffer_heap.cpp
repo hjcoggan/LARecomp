@@ -7,6 +7,10 @@
 
 #include <rex/logging/log_category.h>
 
+#ifdef LARECOMP_BLOOD
+#include <la_blood.h>
+#endif
+
 #include "device.h"
 #include "frame.h"
 
@@ -14,11 +18,28 @@ namespace mcla::gpu {
 
 namespace {
 
-constexpr uint64_t AlignUp(uint64_t value, uint64_t alignment) {
-  return (value + alignment - 1) & ~(alignment - 1);
+uint64_t AlignUp256(uint64_t value) {
+#ifdef LARECOMP_BLOOD
+  return la_seg_align_up_256(value);
+#else
+  return (value + BufferHeap::kAlignment - 1) & ~(BufferHeap::kAlignment - 1);
+#endif
 }
 
 }  // namespace
+
+uint32_t BufferHeap::BucketForSize(uint64_t size) {
+#ifdef LARECOMP_BLOOD
+  return la_seg_bucket_for_size(size);
+#else
+  const uint64_t units = size >> 8;
+  if (units == 0) {
+    return 0;
+  }
+  const uint32_t b = 63u - static_cast<uint32_t>(std::countl_zero(units));
+  return b < kNumBuckets ? b : (kNumBuckets - 1);
+#endif
+}
 
 void BufferHeap::BoundaryMap::Clear() {
   slots.clear();
@@ -120,14 +141,17 @@ uint32_t BufferHeap::AllocNode(uint32_t page, uint64_t offset, uint64_t length) 
   } else {
     id = uint32_t(nodes_.size());
     nodes_.emplace_back();
+    node_prevs_.push_back(kInvalidNode);
+    node_nexts_.push_back(kInvalidNode);
+    node_buckets_.push_back(0);
   }
   FreeNode& n = nodes_[id];
   n.offset = offset;
   n.length = length;
   n.page = page;
-  n.prev = kInvalidNode;
-  n.next = kInvalidNode;
-  n.bucket = BucketForSize(length);
+  node_prevs_[id] = kInvalidNode;
+  node_nexts_[id] = kInvalidNode;
+  node_buckets_[id] = BucketForSize(length);
   return id;
 }
 
@@ -136,26 +160,41 @@ void BufferHeap::ReleaseNode(uint32_t id) {
 }
 
 void BufferHeap::LinkBucket(uint32_t id) {
-  FreeNode& n = nodes_[id];
-  const uint32_t b = BucketForSize(n.length);
-  n.bucket = b;
+#ifdef LARECOMP_BLOOD
+  non_empty_mask_ = la_seg_link_node(
+      bucket_heads_.data(), bucket_heads_.size(),
+      node_prevs_.data(), node_prevs_.size(),
+      node_nexts_.data(), node_nexts_.size(),
+      node_buckets_.data(), node_buckets_.size(),
+      non_empty_mask_, id, BucketForSize(nodes_[id].length));
+#else
+  const uint32_t b = BucketForSize(nodes_[id].length);
+  node_buckets_[id] = b;
   const uint32_t head = bucket_heads_[b];
-  n.prev = kInvalidNode;
-  n.next = head;
+  node_prevs_[id] = kInvalidNode;
+  node_nexts_[id] = head;
   if (head != kInvalidNode) {
-    nodes_[head].prev = id;
+    node_prevs_[head] = id;
   }
   bucket_heads_[b] = id;
   non_empty_mask_ |= (1u << b);
+#endif
 }
 
 void BufferHeap::UnlinkBucket(uint32_t id) {
-  FreeNode& n = nodes_[id];
-  const uint32_t b = n.bucket;
-  const uint32_t prev = n.prev;
-  const uint32_t next = n.next;
+#ifdef LARECOMP_BLOOD
+  non_empty_mask_ = la_seg_unlink_node(
+      bucket_heads_.data(), bucket_heads_.size(),
+      node_prevs_.data(), node_prevs_.size(),
+      node_nexts_.data(), node_nexts_.size(),
+      node_buckets_.data(), node_buckets_.size(),
+      non_empty_mask_, id);
+#else
+  const uint32_t b = node_buckets_[id];
+  const uint32_t prev = node_prevs_[id];
+  const uint32_t next = node_nexts_[id];
   if (prev != kInvalidNode) {
-    nodes_[prev].next = next;
+    node_nexts_[prev] = next;
   } else {
     bucket_heads_[b] = next;
     if (next == kInvalidNode) {
@@ -163,15 +202,24 @@ void BufferHeap::UnlinkBucket(uint32_t id) {
     }
   }
   if (next != kInvalidNode) {
-    nodes_[next].prev = prev;
+    node_prevs_[next] = prev;
   }
-  n.prev = kInvalidNode;
-  n.next = kInvalidNode;
+  node_prevs_[id] = kInvalidNode;
+  node_nexts_[id] = kInvalidNode;
+#endif
 }
 
 uint32_t BufferHeap::FindFitNode(uint64_t length) const {
   const uint32_t b = BucketForSize(length);
   const bool exact_pow2 = (length & (length - 1)) == 0;
+#ifdef LARECOMP_BLOOD
+  const uint32_t start_b = la_seg_start_bucket_for_alloc(length);
+  const uint32_t picked = la_seg_pick_bucket(non_empty_mask_, start_b);
+  // Every block in buckets >= start_b is guaranteed >= length (O(1) via ctz).
+  if (picked != kInvalidNode) {
+    return bucket_heads_[picked];
+  }
+#else
   const uint32_t start_b = exact_pow2 ? b : (b < kNumBuckets - 1 ? b + 1 : kNumBuckets - 1);
   // Every block in buckets >= start_b is guaranteed >= length (O(1) via ctz).
   const uint32_t avail = non_empty_mask_ >> start_b;
@@ -179,9 +227,10 @@ uint32_t BufferHeap::FindFitNode(uint64_t length) const {
     const uint32_t picked = start_b + uint32_t(std::countr_zero(avail));
     return bucket_heads_[picked];
   }
+#endif
   // If no strictly larger bucket is available, inspect same bucket before growing a page.
   if (!exact_pow2 && (non_empty_mask_ & (1u << b)) != 0) {
-    for (uint32_t id = bucket_heads_[b]; id != kInvalidNode; id = nodes_[id].next) {
+    for (uint32_t id = bucket_heads_[b]; id != kInvalidNode; id = node_nexts_[id]) {
       if (nodes_[id].length >= length) {
         return id;
       }
@@ -206,6 +255,9 @@ void BufferHeap::Shutdown() {
   pages_.clear();
   empty_slots_.clear();
   nodes_.clear();
+  node_prevs_.clear();
+  node_nexts_.clear();
+  node_buckets_.clear();
   free_nodes_.clear();
   bucket_heads_.fill(kInvalidNode);
   non_empty_mask_ = 0;
@@ -260,7 +312,7 @@ BufferHeap::Allocation BufferHeap::Allocate(uint64_t size) {
   if (size > UINT64_MAX - (kAlignment - 1)) {
     return a;
   }
-  const uint64_t length = AlignUp(size, kAlignment);
+  const uint64_t length = AlignUp256(size);
   if (length > kPageSize) {
     uint32_t index;
     if (!AddPage(length, /*dedicated=*/true, &index)) {
@@ -373,7 +425,7 @@ void BufferHeap::Free(const Allocation& allocation) {
   }
   const uint32_t page = allocation.page;
   const uint64_t offset = allocation.offset;
-  const uint64_t length = AlignUp(allocation.size, kAlignment);
+  const uint64_t length = AlignUp256(allocation.size);
   frames_->RetireAction([this, page, offset, length] { Release(page, offset, length); });
 }
 

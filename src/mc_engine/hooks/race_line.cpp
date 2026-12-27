@@ -24,7 +24,7 @@
 //
 // 2. Native versions (race_line_native_mask, default 3, read at start): bit 0 the backward speed pass
 //    (sub_8216CBC0), bit 1 the forward pass (sub_8216CDD0). Bit for bit the recompiled functions' results
-//    (race_line_test.cpp); they need FMA3 and plain guest RAM, and otherwise the recompiled function runs.
+//    (race_line_test.cpp); they need hardware fused multiply-add (FMA3 on x86-64, baseline on AArch64) and plain guest RAM, and otherwise the recompiled function runs.
 //    The first race_line_check_calls (3000) calls of each pass run both versions on the same input in the game and
 //    compare the path they leave (and f1); a difference switches that pass back to the recompiled function for the
 //    session and says where in the log (the same safety as lzx_native's).
@@ -33,7 +33,7 @@
 // 4. Twins of the path functions (race_line_twin, default 0 = recompiled): sub_8216E408 (headings, curvature and speed limits of the path's
 //    samples) and sub_8216F900 (the samples from the control points) with their callees, generated into the build directory over a local register file.
 //    If the generated header is absent, the recompiled path functions run. Unlike the native speed passes in (2), the twins leave the context exactly
-//    as the recompiled function does (every register it names, the flush state of the host's MXCSR), so nothing about the
+//    as the recompiled function does (every register it names, the flush state of the host's floating-point control register), so nothing about the
 //    registers has to be argued. Mode 1: the first race_line_check_calls calls of each also run recompiled and are compared (every byte of the blocks and the stack
 //    window), a difference switches that twin off; mode 2: every call is checked, the game keeps the recompiled result, the log counts the differences.
 //
@@ -251,13 +251,13 @@ std::atomic<uint32_t> g_checked[kPassCount];   // calls checked so far
 uint32_t NativeMask() {
     static const uint32_t mask = [] {
         uint32_t m = static_cast<uint32_t>(larecomp::settings::race_line_native_mask.Get()) & 3u;
-#if RL_HAS_X86
+#if RL_HAS_NATIVE
         const bool fma = race_line::Fma3Available();
 #else
         const bool fma = false;
 #endif
         if (m && !fma) {
-            LARECOMP_APP_INFO("[RaceLine] this CPU has no FMA3 (or the OS does not save AVX state): the Race Line passes stay recompiled");
+            LARECOMP_APP_INFO("[RaceLine] this CPU lacks the hardware fused multiply-add the native passes need: the Race Line passes stay recompiled");
             m = 0;
         }
         LARECOMP_APP_INFO("[RaceLine] native passes: mask {:#x} (bit 0 backward speed pass sub_8216CBC0, bit 1 forward pass sub_8216CDD0; 0 = recompiled); the first {} calls of each are checked "
@@ -275,7 +275,7 @@ uint32_t CheckLimit() {
 
 bool PassOn(Pass p) { return ((NativeMask() >> p) & 1u) != 0 && !g_pass_off[p].load(std::memory_order_relaxed); }
 
-#if RL_HAS_X86
+#if RL_HAS_NATIVE
 const race_line::Constants& Consts(const uint8_t* base) {
     static const race_line::Constants k = race_line::Constants::Load(base);
     return k;
@@ -362,7 +362,7 @@ uint32_t TwinMode() {
         uint32_t m = static_cast<uint32_t>(larecomp::settings::race_line_twin.Get());
         if (m > 2) m = 2;
         if (m && !race_line::Fma3Available()) {
-            LARECOMP_APP_INFO("[RaceLine] this CPU has no FMA3 (or the OS does not save AVX state): the path functions stay recompiled");
+            LARECOMP_APP_INFO("[RaceLine] this CPU lacks the hardware fused multiply-add the path functions need: the path functions stay recompiled");
             m = 0;
         }
         if (m) {
@@ -466,14 +466,14 @@ void CallPathFunction(Twin t, PPCContext& ctx, uint8_t* base, PPCFunc* original,
         at += spans[i].len;
     }
     PPCContext twin_ctx = ctx;
-    const uint32_t csr0 = _mm_getcsr();
+    const uint32_t csr0 = rex::ppc::FPSCRPlatform::GetCSR();
     twin(twin_ctx, base);
-    const uint32_t csr_twin = _mm_getcsr();
+    const uint32_t csr_twin = rex::ppc::FPSCRPlatform::GetCSR();
     for (uint32_t i = 0; i < spans_n; ++i) std::memcpy(buf.twin + offsets[i], base + spans[i].addr, spans[i].len);
     for (uint32_t i = 0; i < spans_n; ++i) std::memcpy(base + spans[i].addr, buf.before + offsets[i], spans[i].len);  // the input again
-    _mm_setcsr(csr0);
+    rex::ppc::FPSCRPlatform::SetCSR(csr0);
     original(ctx, base);
-    const uint32_t csr_original = _mm_getcsr();
+    const uint32_t csr_original = rex::ppc::FPSCRPlatform::GetCSR();
     const uint64_t number = st.checked.fetch_add(1, std::memory_order_relaxed) + 1;
 
     char where[160];
@@ -497,7 +497,7 @@ void CallPathFunction(Twin t, PPCContext& ctx, uint8_t* base, PPCFunc* original,
     }
     if (same && csr_twin != csr_original) {
         same = false;
-        std::snprintf(where, sizeof where, "the flush mode left in MXCSR: twin %08x, recompiled %08x", csr_twin, csr_original);
+        std::snprintf(where, sizeof where, "the flush mode left in the host FP control register: twin %08x, recompiled %08x", csr_twin, csr_original);
     }
     if (same) {
         if (mode == 1 && number == CheckLimit()) LARECOMP_APP_INFO("[RaceLine] the twin of {}: the first {} calls came out bit for bit like the recompiled function's", kTwinNames[t], number);
@@ -639,7 +639,7 @@ extern "C" REX_FUNC(rex_sub_82171078) {
 
 extern "C" REX_FUNC(rex_sub_8216CBC0) {
     // r3 = tuning block, r4 = vehicle tuning, r5 = path; returns f1 (the mean of the samples' +36 fields).
-#if RL_HAS_X86
+#if RL_HAS_NATIVE
     if (PassOn(kBackward)) {
         if (PlainPassBlocks(ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32)) {
             ctx.fpscr.DisableFlushMode();
@@ -667,7 +667,7 @@ extern "C" REX_FUNC(rex_sub_8216CBC0) {
 
 extern "C" REX_FUNC(rex_sub_8216CDD0) {
     // r3 = tuning block, r4 = vehicle tuning, r5 = path, f1 = the backward pass's result; returns nothing.
-#if RL_HAS_X86
+#if RL_HAS_NATIVE
     if (PassOn(kForward)) {
         if (PlainPassBlocks(ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32)) {
             ctx.fpscr.DisableFlushMode();

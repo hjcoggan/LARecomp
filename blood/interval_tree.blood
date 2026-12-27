@@ -163,6 +163,47 @@ pub fn query_node(
     hits.to_u32()
 }
 
+/// C ABI exports for `src/gpu/region_index.cpp`. RegionIndex stores its
+/// overlapping ranges in a B+ tree of fixed 32-entry nodes rather than a flat
+/// sorted array, so only the allocation-free scalar and max-end primitives are
+/// shared; the flat_insert / flat_remove / query_node helpers above remain
+/// module-internal.
+@export("la_itree_end_inc")
+pub fn la_itree_end_inc(start: u32, length: u32) -> u32 {
+    end_inc(start, length)
+}
+
+@export("la_itree_key_less")
+pub fn la_itree_key_less(a_start: u32, a_id: u32, b_start: u32, b_id: u32) -> bool {
+    key_less(a_start, a_id, b_start, b_id)
+}
+
+@export("la_itree_overlaps_inc")
+pub fn la_itree_overlaps_inc(r_start: u32, r_end_inc: u32, q_start: u32, q_end_inc: u32) -> bool {
+    overlaps_inc(r_start, r_end_inc, q_start, q_end_inc)
+}
+
+@export("la_itree_recompute_max_end")
+pub fn la_itree_recompute_max_end(ends: [u32], count: u32) -> u32 {
+    recompute_max_end(ends, count)
+}
+
+test "C ABI primitives match inclusive interval rules" {
+    assert la_itree_end_inc(0xffff0000, 0x10000) == 0xffffffff
+    assert la_itree_end_inc(0xffffffff, 1) == 0xffffffff
+    assert la_itree_end_inc(0xfffffffe, 2) == 0xffffffff
+    assert la_itree_end_inc(0x1000, 0x100) == 0x10ff
+    assert la_itree_key_less(1, 2, 1, 3)
+    assert !la_itree_key_less(1, 3, 1, 2)
+    assert la_itree_overlaps_inc(0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff)
+    assert !la_itree_overlaps_inc(0, 0xfffffffe, 0xffffffff, 0xffffffff)
+    assert la_itree_overlaps_inc(0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff)
+    let ends: [u32; 4] = [0x10, 0xffffffff, 0x20, 0x30]
+    assert la_itree_recompute_max_end(ends, 0) == 0
+    assert la_itree_recompute_max_end(ends, 1) == 0x10
+    assert la_itree_recompute_max_end(ends, 4) == 0xffffffff
+}
+
 test "end_inc avoids 32-bit wraparound at 2^32" {
     assert end_inc(0xffff0000, 0x10000) == 0xffffffff
     assert end_inc(0xffffffff, 1) == 0xffffffff

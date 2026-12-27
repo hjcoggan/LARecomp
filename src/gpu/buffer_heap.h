@@ -16,7 +16,9 @@
 // (zero stale bucket buildup). A request larger than a page gets a dedicated
 // buffer. Free() is deferred by the FrameRing's serial rule: the range becomes
 // reusable only once every use recorded so far has completed on the GPU.
-// Pages are kept for the life of the renderer.
+// Pages are kept for the life of the renderer. With LARECOMP_BLOOD, the bucket
+// math and list link/unlink run through blood/seg_alloc.blood (la_seg_*); the
+// pure C++ path is the exact fallback.
 //
 // Threading: render thread only, after Initialize.
 // ===========================================================================
@@ -78,14 +80,7 @@ class BufferHeap {
   plume::RenderBuffer* page_buffer(uint32_t page) const { return pages_[page].buffer.get(); }
   const Stats& stats() const { return stats_; }
 
-  static constexpr uint32_t BucketForSize(uint64_t size) {
-    const uint64_t units = size >> 8;
-    if (units == 0) {
-      return 0;
-    }
-    const uint32_t b = 63u - static_cast<uint32_t>(std::countl_zero(units));
-    return b < kNumBuckets ? b : (kNumBuckets - 1);
-  }
+  static uint32_t BucketForSize(uint64_t size);
 
  private:
   static constexpr uint32_t kInvalidNode = UINT32_MAX;
@@ -100,9 +95,6 @@ class BufferHeap {
     uint64_t offset = 0;
     uint64_t length = 0;
     uint32_t page = 0;
-    uint32_t prev = kInvalidNode;
-    uint32_t next = kInvalidNode;
-    uint32_t bucket = 0;
   };
 
   // Flat open-addressing map from (page << 32) | offset -> FreeNode id.
@@ -146,6 +138,9 @@ class BufferHeap {
   std::vector<Page> pages_;
   std::vector<uint32_t> empty_slots_;  // released dedicated pages, reusable indices
   std::vector<FreeNode> nodes_;
+  std::vector<uint32_t> node_prevs_;
+  std::vector<uint32_t> node_nexts_;
+  std::vector<uint32_t> node_buckets_;
   std::vector<uint32_t> free_nodes_;
   std::array<uint32_t, kNumBuckets> bucket_heads_ = [] {
     std::array<uint32_t, kNumBuckets> a{};

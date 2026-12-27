@@ -120,6 +120,86 @@ pub fn unlink_node(
     new_mask
 }
 
+// C ABI wrappers for `src/gpu/buffer_heap.cpp`. Every call is bounded and
+// allocation-free; malformed slice lengths or ids leave caller state intact
+// and return the incoming mask (or the safe scalar result).
+@export("la_seg_align_up_256")
+pub fn la_seg_align_up_256(size: u64) -> u64 {
+    align_up_256(size)
+}
+
+@export("la_seg_bucket_for_size")
+pub fn la_seg_bucket_for_size(size: u64) -> u32 {
+    bucket_for_size(size)
+}
+
+@export("la_seg_start_bucket_for_alloc")
+pub fn la_seg_start_bucket_for_alloc(aligned_size: u64) -> u32 {
+    start_bucket_for_alloc(aligned_size)
+}
+
+@export("la_seg_pick_bucket")
+pub fn la_seg_pick_bucket(non_empty_mask: u32, start_bucket: u32) -> u32 {
+    pick_bucket(non_empty_mask, start_bucket)
+}
+
+@export("la_seg_link_node")
+pub fn la_seg_link_node(
+    mut heads: [u32],
+    mut prevs: [u32],
+    mut nexts: [u32],
+    mut buckets: [u32],
+    mask: u32,
+    node_id: u32,
+    b: u32,
+) -> u32 {
+    if heads.len() < NUM_BUCKETS.to_u64() || b >= NUM_BUCKETS || node_id == INVALID_NODE {
+        return mask
+    }
+    let idx = node_id.to_u64()
+    if idx >= prevs.len() || idx >= nexts.len() || idx >= buckets.len() {
+        return mask
+    }
+    let head = heads[b.to_u64()]
+    if head != INVALID_NODE &&
+       (head.to_u64() >= prevs.len() || head.to_u64() >= nexts.len() ||
+        head.to_u64() >= buckets.len()) {
+        return mask
+    }
+    link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, node_id, b)
+}
+
+@export("la_seg_unlink_node")
+pub fn la_seg_unlink_node(
+    mut heads: [u32],
+    mut prevs: [u32],
+    mut nexts: [u32],
+    buckets: [u32],
+    mask: u32,
+    node_id: u32,
+) -> u32 {
+    if heads.len() < NUM_BUCKETS.to_u64() || node_id == INVALID_NODE {
+        return mask
+    }
+    let idx = node_id.to_u64()
+    if idx >= prevs.len() || idx >= nexts.len() || idx >= buckets.len() {
+        return mask
+    }
+    let b = buckets[idx]
+    if b >= NUM_BUCKETS {
+        return mask
+    }
+    let p = prevs[idx]
+    let n = nexts[idx]
+    if p != INVALID_NODE && p.to_u64() >= nexts.len() {
+        return mask
+    }
+    if n != INVALID_NODE && n.to_u64() >= prevs.len() {
+        return mask
+    }
+    unlink_node(mut heads, mut prevs, mut nexts, buckets, mask, node_id)
+}
+
 test "bucket boundaries match 63 - clz(size >> 8) clamped to 0..31" {
     assert bucket_for_size(0) == 0
     assert bucket_for_size(255) == 0
@@ -200,4 +280,45 @@ test "churn relinking across buckets leaves zero stale bits" {
         assert heads[b.to_u64()] == INVALID_NODE
         round += 1
     }
+}
+
+test "exported wrappers validate bounds and match helper results" {
+    assert la_seg_align_up_256(0) == 0
+    assert la_seg_align_up_256(1) == 256
+    assert la_seg_align_up_256(256) == 256
+    assert la_seg_align_up_256(257) == 512
+    assert la_seg_align_up_256(0xffffffffffffff00) == 0xffffffffffffff00
+    assert la_seg_align_up_256(0xffffffffffffff01) == 0
+    assert la_seg_align_up_256(0xffffffffffffffff) == 0
+    assert la_seg_bucket_for_size(0) == 0
+    assert la_seg_bucket_for_size(257) == 0
+    assert la_seg_bucket_for_size(1u64 << 39) == 31
+    assert la_seg_bucket_for_size(0xffffffffffffffff) == 31
+    assert la_seg_start_bucket_for_alloc(768) == 2
+    assert la_seg_start_bucket_for_alloc(65536) == 8
+    assert la_seg_pick_bucket(0, 0) == INVALID_NODE
+    assert la_seg_pick_bucket(1u32 << 8, 0) == 8
+    assert la_seg_pick_bucket(0, 32) == INVALID_NODE
+
+    let heads: [u32; 32] = [INVALID_NODE; 32]
+    let prevs: [u32; 2] = [INVALID_NODE; 2]
+    let nexts: [u32; 2] = [INVALID_NODE; 2]
+    let buckets: [u32; 2] = [0; 2]
+    let mask: u32 = 0
+    assert la_seg_link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 0, 32) == 0
+    assert la_seg_link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 2, 0) == 0
+    assert heads[0] == INVALID_NODE && prevs[0] == INVALID_NODE
+    let short_heads: [u32; 31] = [INVALID_NODE; 31]
+    assert la_seg_link_node(mut short_heads, mut prevs, mut nexts, mut buckets, mask, 0, 0) == 0
+    assert la_seg_unlink_node(mut heads, mut prevs, mut nexts, buckets, mask, 2) == 0
+
+    let m1 = la_seg_link_node(mut heads, mut prevs, mut nexts, mut buckets, mask, 0, 8)
+    assert m1 == (1u32 << 8) && heads[8] == 0 && buckets[0] == 8
+    let m2 = la_seg_link_node(mut heads, mut prevs, mut nexts, mut buckets, m1, 1, 8)
+    assert m2 == (1u32 << 8) && heads[8] == 1 && nexts[1] == 0 && prevs[0] == 1
+    assert la_seg_unlink_node(mut heads, mut prevs, mut nexts, buckets, m2, 2) == m2
+    let m3 = la_seg_unlink_node(mut heads, mut prevs, mut nexts, buckets, m2, 0)
+    assert m3 == (1u32 << 8) && heads[8] == 1 && prevs[1] == INVALID_NODE && nexts[1] == INVALID_NODE
+    let m4 = la_seg_unlink_node(mut heads, mut prevs, mut nexts, buckets, m3, 1)
+    assert m4 == 0 && heads[8] == INVALID_NODE
 }

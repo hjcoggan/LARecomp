@@ -27,6 +27,10 @@
 #include <cstdint>
 #include <vector>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace mcla::gpu {
 
 class RegionIndex {
@@ -57,8 +61,7 @@ class RegionIndex {
     if (length == 0 || height_ == 0) {
       return;
     }
-    const uint32_t rem = UINT32_MAX - start;
-    const uint32_t q_end_inc = (length - 1 <= rem) ? (start + (length - 1)) : UINT32_MAX;
+    const uint32_t q_end_inc = EndInc(start, length);
     if (height_ == 1) {
       ScanLeaf(root_, start, q_end_inc, fn);
       return;
@@ -77,7 +80,7 @@ class RegionIndex {
         if (ms[i] > q_end_inc) {
           break;
         }
-        if (me[i] >= start) {
+        if (OverlapsInc(ms[i], me[i], start, q_end_inc)) {
           ScanLevel2(ch[i], start, q_end_inc, fn);
         }
       }
@@ -129,7 +132,7 @@ class RegionIndex {
       if (s[i] > q_end_inc) {
         break;
       }
-      if (e[i] >= q_start) {
+      if (OverlapsInc(s[i], e[i], q_start, q_end_inc)) {
         fn(ids[i]);
       }
     }
@@ -146,7 +149,7 @@ class RegionIndex {
       if (ms[i] > q_end_inc) {
         break;
       }
-      if (me[i] >= q_start) {
+      if (OverlapsInc(ms[i], me[i], q_start, q_end_inc)) {
         ScanLeaf(ch[i], q_start, q_end_inc, fn);
       }
     }
@@ -171,7 +174,7 @@ class RegionIndex {
         continue;
       }
       const uint32_t i = top.idx++;
-      if (node.max_end[i] >= q_start) {
+      if (OverlapsInc(node.min_start[i], node.max_end[i], q_start, q_end_inc)) {
         if (top.height == 2) {
           ScanLeaf(node.child[i], q_start, q_end_inc, fn);
         } else {
@@ -186,12 +189,29 @@ class RegionIndex {
   }
 
   static bool KeyLess(uint32_t a_start, uint32_t a_id, uint32_t b_start, uint32_t b_id) {
+#ifdef LARECOMP_BLOOD
+    return la_itree_key_less(a_start, a_id, b_start, b_id);
+#else
     return a_start < b_start || (a_start == b_start && a_id < b_id);
+#endif
   }
 
   static uint32_t EndInc(uint32_t start, uint32_t length) {
+#ifdef LARECOMP_BLOOD
+    return length == 0 ? UINT32_MAX : la_itree_end_inc(start, length);
+#else
     const uint32_t rem = UINT32_MAX - start;
     return (length - 1 <= rem) ? (start + (length - 1)) : UINT32_MAX;
+#endif
+  }
+
+  static bool OverlapsInc(uint32_t r_start, uint32_t r_end_inc, uint32_t q_start,
+                          uint32_t q_end_inc) {
+#ifdef LARECOMP_BLOOD
+    return la_itree_overlaps_inc(r_start, r_end_inc, q_start, q_end_inc);
+#else
+    return r_start <= q_end_inc && r_end_inc >= q_start;
+#endif
   }
 
   struct Slot {

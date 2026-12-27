@@ -6,7 +6,7 @@
 // The build writes race_line_twin_gen.h from the player's recompiled sources. It holds one line per instruction over a LOCAL register file.
 // This header defines the memory and vector operations, the hook entry points and the context comparison:
 //  - single-precision instructions are a double operation rounded to float once (race_line::S); fused multiply-adds are the CPU's instruction (race_line::Fma:
-//    needs FMA3, callers check race_line::Fma3Available(), the baseline build's recompiled code calls std::fma);
+//    needs hardware FMA, FMA3 on x86-64 and baseline on AArch64; callers check race_line::Fma3Available(), the baseline build's recompiled code calls std::fma);
 //  - the vector instructions are the same simde operations, the dot products the SDK's own (rex::ppc::Vmsum3fp128 / Vmsum4fp128), the flush-to-zero mode is
 //    switched where the recompiled code switches it (PPCFPSCRRegister, on a local copy of the thread's FPSCR that Load / Store carry in and out);
 //  - memory is big-endian guest memory at base + address, read and written in the recompiled order but with plain accesses (the recompiled code's are volatile): fine
@@ -15,11 +15,11 @@
 // Callers must pass plain guest RAM (race_line::PlainBlock on the blocks, the stack below the physical window): the twins do not apply the physical-window offset
 // that the recompiled code's accesses carry for addresses at or above 0xE0000000.
 //
-// x86 only (the generated header needs FMA3 and the SDK's simde); elsewhere this header is empty and the recompiled functions run.
+// x86-64 and AArch64 Linux (the generated header needs hardware FMA and the SDK's simde); elsewhere this header is empty and the recompiled functions run.
 //
 #include "race_line_native.h"
 
-#if RL_HAS_X86 && !defined(RL_NO_TWIN) && __has_include(<race_line_twin_gen.h>)  // An absent build header leaves the recompiled functions active.
+#if RL_HAS_NATIVE && !defined(RL_NO_TWIN) && __has_include(<race_line_twin_gen.h>)  // An absent build header leaves the recompiled functions active.
 #define RL_HAS_TWIN 1
 
 #include <rex/ppc/context.h>
@@ -30,8 +30,13 @@
 #include <cstring>
 
 #define RLT_INL __attribute__((always_inline)) inline
+#if RL_HAS_X86
 #define RLT_FN __attribute__((target("fma"), always_inline)) inline
 #define RLT_ENTRY __attribute__((target("fma"), noinline))
+#else
+#define RLT_FN __attribute__((always_inline)) inline
+#define RLT_ENTRY __attribute__((noinline))
+#endif
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
