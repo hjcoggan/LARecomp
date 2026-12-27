@@ -28,6 +28,10 @@
 
 #include <cstdint>
 
+#ifdef LARECOMP_BLOOD
+#include "la_blood.h"
+#endif
+
 namespace mcla::gpu::depth_offset {
 
 // In guest depth units. The game's offsets are 0.275 (the cockpit) or at most
@@ -40,18 +44,30 @@ inline constexpr float kReferenceDepth = 3.0f / 32.0f;
 
 // Only positive offsets: the game has no large negative one, and a range cannot start below 0.
 inline bool IsLarge(bool float24_depth, float guest_offset) {
+#ifdef LARECOMP_BLOOD
+  return la_depth_offset_is_large(float24_depth, guest_offset);
+#else
   return float24_depth && guest_offset >= kLargeOffset;
+#endif
 }
 
 // The share k of the depth range a large offset takes off its near-zero end.
 inline float RangeShift(float guest_offset) {
+#ifdef LARECOMP_BLOOD
+  return la_depth_offset_range_shift(guest_offset);
+#else
   const float k = guest_offset / 8.0f / (1.0f - kReferenceDepth);
   return k < 0.5f ? k : 0.5f;
+#endif
 }
 
 // The new minDepth of a viewport of range [min_depth, max_depth].
 inline float ShiftedMinDepth(float min_depth, float max_depth, float range_shift) {
+#ifdef LARECOMP_BLOOD
+  return la_depth_offset_shifted_min_depth(min_depth, max_depth, range_shift);
+#else
   return min_depth + (max_depth - min_depth) * range_shift;
+#endif
 }
 
 }  // namespace mcla::gpu::depth_offset

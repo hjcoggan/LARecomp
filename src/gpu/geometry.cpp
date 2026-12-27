@@ -83,6 +83,32 @@ void ApplyEndian(uint8_t* dst, const uint8_t* src, uint32_t length, uint32_t end
   }
 }
 
+#if defined(__ARM_NEON)
+// For whole quads with a uniform dword swap, keep one swapped vertex in
+// registers and write four consecutive copies without touching scratch.
+bool FoldDwords(const StreamPlan& plan, const uint8_t* src, uint32_t count, uint8_t* dst) {
+  if (count % 4 || (plan.stride != 32 && plan.stride != 48)) return false;
+  for (const SwapRange& range : plan.swaps) {
+    if (range.unit != 4) return false;
+  }
+  auto fold = [&]<size_t Width>() {
+    for (; count; count -= 4, src += Width, dst += 4 * Width) {
+      uint8x16_t vertex[Width / 16];
+      for (size_t i = 0; i < Width / 16; ++i) {
+        vertex[i] = vrev32q_u8(vld1q_u8(src + 16 * i));
+      }
+      for (size_t j = 0; j < 4; ++j) {
+        for (size_t i = 0; i < Width / 16; ++i) {
+          vst1q_u8(dst + j * Width + 16 * i, vertex[i]);
+        }
+      }
+    }
+    return true;
+  };
+  return plan.stride == 32 ? fold.operator()<32>() : fold.operator()<48>();
+}
+#endif
+
 // Keep reads in cached scratch memory. Constant sizes let the compiler load
 // one vertex into registers and store it four times to the upload ring.
 void ExpandQuads(uint8_t* dst, const uint8_t* src, uint32_t count, uint32_t stride) {
@@ -951,7 +977,13 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
     stats_.profile_cycles[0] += cycles::Now() - drain_start;
   }
   const DrawRecord& r = view.record();
-  out = DrawGeometry{};
+  // Every active slot is written below, including the optional zero stream.
+  // Consumers only bind [0, slot_count) and use index_view when indexed.
+  out.indexed = false;
+  out.count = 0;
+  out.first = 0;
+  out.base_vertex = 0;
+  out.list_state_changed = false;
   out.topology = primitive.topology;
   out.slot_count = uint32_t(layout.slots.size());
   const PrimitiveConversion conversion = primitive.conversion;
@@ -1064,7 +1096,7 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
         const uint32_t last_source = (r.start + r.count - 1) / 4;
         const uint32_t available = stride ? size / stride : 0;
         const uint32_t readable_last = std::min(last_source, available ? available - 1 : 0);
-        bool have_sources = false;
+        uint32_t valid = 0;
         if (available > first_source) {
           // The sources once, swapped; then each four times.
           const uint32_t source_bytes = (readable_last - first_source + 1) * stride;
@@ -1072,16 +1104,15 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
           if (!src) {
             return Result::kUnreadable;
           }
-          if (scratch_fold_.size() < source_bytes) scratch_fold_.resize(source_bytes);
-          SwapVertices(plan, src, source_bytes, scratch_fold_.data());
-          have_sources = true;
-        }
-        // start is quad-aligned. Only the final quad can be partial.
-        const uint32_t valid = have_sources
-            ? uint32_t(std::min<uint64_t>(r.count, uint64_t(available - first_source) * 4))
-            : 0;
-        if (valid) {
-          ExpandQuads(span.cpu, scratch_fold_.data(), valid, stride);
+          valid = uint32_t(std::min<uint64_t>(r.count, uint64_t(available - first_source) * 4));
+#if defined(__ARM_NEON)
+          if (!FoldDwords(plan, src, valid, span.cpu))
+#endif
+          {
+            if (scratch_fold_.size() < source_bytes) scratch_fold_.resize(source_bytes);
+            SwapVertices(plan, src, source_bytes, scratch_fold_.data());
+            ExpandQuads(span.cpu, scratch_fold_.data(), valid, stride);
+          }
         }
         if (valid < r.count) {
           std::memset(span.cpu + size_t(valid) * stride, 0, size_t(r.count - valid) * stride);

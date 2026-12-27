@@ -1792,13 +1792,7 @@ bool ResolveMemory::Holds(const TextureKey& key) {
   return false;
 }
 
-bool ResolveMemory::HoldsRange(uint32_t address, uint32_t length) const {
-  if (length == 0 || newer_low_page_ > newer_high_page_) {
-    return false;
-  }
-  const uint32_t first = std::max(address >> kPageShift, newer_low_page_);
-  const uint32_t last = std::min(uint32_t((uint64_t(address) + length - 1) >> kPageShift),
-                                 std::min(newer_high_page_, kPageCount - 1));
+bool ResolveMemory::HoldsPages(uint32_t first, uint32_t last) const {
   return BitsetAny(newer_l1_.data(), newer_l2_.data(), first, last);
 }
 

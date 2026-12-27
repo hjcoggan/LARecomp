@@ -78,6 +78,7 @@
 // on the host builder thread and reads only the shader and layout Initialize made.
 // ===========================================================================
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -261,7 +262,23 @@ class ResolveMemory {
   // drops with ParticleRenderVS, which reads that memory as four vertex
   // streams. Whether a page of [address, address + length) holds bytes guest
   // memory does not.
-  bool HoldsRange(uint32_t address, uint32_t length) const;
+  bool HoldsRange(uint32_t address, uint32_t length) const {
+    if (!length) {
+      return false;
+    }
+    // Clipping also rejects the initial empty bounds and disjoint streams.
+    const uint32_t first = std::max(address >> kPageShift, newer_low_page_);
+    const uint32_t last = std::min(uint32_t((uint64_t(address) + length - 1) >> kPageShift),
+                                   newer_high_page_);
+    if (first > last) {
+      return false;
+    }
+    if ((first >> 6) == (last >> 6)) {
+      const uint64_t mask = (~uint64_t(0) << (first & 63)) & (~uint64_t(0) >> (63 - (last & 63)));
+      return (newer_l1_[first >> 6] & mask) != 0;
+    }
+    return HoldsPages(first, last);
+  }
   static constexpr uint32_t kMaxVertexCopyStride = 256;  // bytes: 2 mode bits x 64 dwords
   struct VertexCopy {
     uint32_t address = 0;   // the stream's guest physical address (source vertex 0)
@@ -335,6 +352,8 @@ class ResolveMemory {
   uint64_t HeldBytes() const;
 
  private:
+  bool HoldsPages(uint32_t first, uint32_t last) const;
+
   enum PageFlag : uint8_t {
     kValid = 1u << 0,
     kNewer = 1u << 1,
