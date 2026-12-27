@@ -1654,7 +1654,7 @@ void Scene::OnDraw(const uint8_t* payload, plume::RenderCommandList* list, bool 
   if (!list) {
     CountSkip(Skip::kDeviceLost, r, "");
   } else {
-    PreparedDraw d;
+    PreparedDraw d{state_memo_.state};
     bool no_effect = false;
     NoEffect no_effect_reason = NoEffect::kNoTarget;
     std::string detail;
@@ -1804,14 +1804,13 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
                           std::memcmp(r.surfaces, memo.surfaces, sizeof(r.surfaces)) == 0;
   if (state_same) {
     ++memo_hits_[size_t(Memo::kState)];
-    d.state = memo.state;
   } else {
-    d.state = DecodeXenosState(view);
+    memo.state = DecodeXenosState(view);
     memo.valid = true;
     memo.device = r.device;
     std::memcpy(memo.registers, r.registers, sizeof(r.registers));
     std::memcpy(memo.surfaces, r.surfaces, sizeof(r.surfaces));
-    memo.state = d.state;
+    memo.scissor_valid = false;
     memo.formats_valid = false;
     memo.key_valid = false;
     memo.draw_scale_valid = false;
@@ -4197,7 +4196,16 @@ Scene::Skip Scene::Record(PreparedDraw& d, const DrawRecord& r, plume::RenderCom
     bound_.viewport = d.viewport.viewport;
     bound_.viewport_bound = true;
   }
-  plume::RenderRect scissor = ComputeScissor(s, target_height, target_scale);
+  // The state memo covers pitch and both guest edges. Apply UI clipping per draw below.
+  StateMemo& state = state_memo_;
+  if (!state.scissor_valid || state.scissor_height != target_height ||
+      state.scissor_scale != target_scale) {
+    state.scissor = ComputeScissor(s, target_height, target_scale);
+    state.scissor_height = target_height;
+    state.scissor_scale = target_scale;
+    state.scissor_valid = true;
+  }
+  plume::RenderRect scissor = state.scissor;
   if (d.ui_clip < 1.0f) {
     scissor = d.ui_vertical
                   ? SqueezeScissorY(scissor, target_scale.Edge(d.ui_screen_height), d.ui_clip, d.ui_shift)

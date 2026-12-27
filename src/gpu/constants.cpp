@@ -77,22 +77,19 @@ uint32_t PremultFor(xe::BlendOp op, xe::BlendFactor src, xe::BlendFactor dst) {
 const ConstantBanks::Banks& ConstantBanks::Apply(const DrawView& view, Check* check) {
   const DrawRecord& r = view.record();
   Banks& banks = last_device_.Find(devices_, r.device, cache_device_);
-  for (uint32_t k = 0; k < r.vs_delta_count; ++k) {
-    const uint32_t block = view.vs_block_indices()[k] % guest::kConstantBlocksPerBank;
-    std::memcpy(banks.vs.data() + block * guest::kConstantBlockBytes,
-                view.vs_blocks() + k * guest::kConstantBlockBytes, guest::kConstantBlockBytes);
-  }
-  if (r.vs_delta_count) {
-    ++banks.vs_version;
-  }
-  for (uint32_t k = 0; k < r.ps_delta_count; ++k) {
-    const uint32_t block = view.ps_block_indices()[k] % guest::kConstantBlocksPerBank;
-    std::memcpy(banks.ps.data() + block * guest::kConstantBlockBytes,
-                view.ps_blocks() + k * guest::kConstantBlockBytes, guest::kConstantBlockBytes);
-  }
-  if (r.ps_delta_count) {
-    ++banks.ps_version;
-  }
+  // Snapshot the record fields before byte stores can force reloads on each block.
+  const auto apply_blocks = [](auto& bank, uint64_t& version, uint32_t count,
+                               const uint8_t* indices, const uint8_t* blocks) {
+    if (!count) return;
+    for (uint32_t k = 0; k < count; ++k) {
+      const uint32_t block = indices[k] % guest::kConstantBlocksPerBank;
+      std::memcpy(bank.data() + block * guest::kConstantBlockBytes,
+                  blocks + k * guest::kConstantBlockBytes, guest::kConstantBlockBytes);
+    }
+    ++version;
+  };
+  apply_blocks(banks.vs, banks.vs_version, r.vs_delta_count, view.vs_block_indices(), view.vs_blocks());
+  apply_blocks(banks.ps, banks.ps_version, r.ps_delta_count, view.ps_block_indices(), view.ps_blocks());
   if (check) {
     *check = Check{};
     if ((r.flags & kDrawBankCheck) != 0) {
@@ -262,9 +259,6 @@ uint32_t FillSharedConstants(const XenosState& state, const ViewportInfo& viewpo
       PremultFor(rt0.blend.color_comb_fcn, rt0.blend.color_srcblend, rt0.blend.color_destblend);
   uint32_t mode_a =
       PremultFor(rt0.blend.alpha_comb_fcn, rt0.blend.alpha_srcblend, rt0.blend.alpha_destblend);
-  for (uint32_t i = 0; i < 4; ++i) {
-    out.blend_premult_constant[i] = state.blend_constant[i];
-  }
   // RT0's exponent bias: the hardware multiplies the colour output by 2^bias
   // after alpha to coverage; fixed 16-bit targets, stored as SNORM on the
   // host (-32..32 as -1..1), lose 5 more.
@@ -285,6 +279,8 @@ uint32_t FillSharedConstants(const XenosState& state, const ViewportInfo& viewpo
     for (float& c : out.blend_premult_constant) {
       c = scale;
     }
+  } else {
+    std::memcpy(out.blend_premult_constant, state.blend_constant, sizeof(state.blend_constant));
   }
   for (uint32_t i = 1; i < kColorTargetCount; ++i) {
     if (state.color[i].bound && state.color[i].exp_bias != 0) {

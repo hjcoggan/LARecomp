@@ -18,6 +18,10 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#if defined(__linux__) && defined(__aarch64__)
+#include <cerrno>
+#include <time.h>
+#endif
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -270,10 +274,17 @@ static void EnforceFrameLimit(bool xell_paced) {
     // PaceAtSwap), so the deadline is only ever advanced from one place at a time.
 
     auto now_us = [] {
+#if defined(__linux__) && defined(__aarch64__)
+        // Match the clock and epoch of the absolute sleep below.
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+#else
         return static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
+#endif
     };
 
     uint64_t now = now_us();
@@ -283,6 +294,35 @@ static void EnforceFrameLimit(bool xell_paced) {
     }
 
     if (now < next_us) {
+#if defined(__linux__) && defined(__aarch64__)
+        const bool spin = larecomp::settings::frame_limit_spin.Get();
+        // Track a decaying peak in wake latency, capped so a scheduling
+        // stall cannot push the spin budget above 100 us.
+        static thread_local uint64_t late_us = 50;
+        const uint64_t slack_us = spin ? late_us + 5 : 0;
+        if (next_us - now > slack_us) {
+            const uint64_t target = next_us - slack_us;
+            const timespec deadline{static_cast<time_t>(target / 1000000),
+                                    static_cast<long>(target % 1000000) * 1000};
+            int result;
+            do {
+                result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr);
+            } while (result == EINTR);
+            if (result != 0) {
+                const uint64_t current = now_us();
+                if (current < target) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(target - current));
+                }
+            }
+            const uint64_t woke = now_us();
+            const uint64_t late = woke > target ? woke - target : 0;
+            late_us = std::clamp<uint64_t>(std::max(late, late_us * 98 / 100), 5, 95);
+        }
+        const uint64_t spin_from = now_us();
+        while (spin && now_us() < next_us) {
+            __asm__ __volatile__("yield" ::: "memory");
+        }
+#else
         uint64_t remaining = next_us - now;
 #if defined(_WIN32)
         // A high-resolution waitable timer (Windows 10 1803 and later) wakes a fraction of a
@@ -335,6 +375,7 @@ static void EnforceFrameLimit(bool xell_paced) {
 #endif
             std::this_thread::yield();
         }
+#endif
         // How much wall time this thread spent burning a core to hit the
         // deadline, as opposed to sleeping through it.
         g_limiter_spin_us.fetch_add(now_us() - spin_from, std::memory_order_relaxed);

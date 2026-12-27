@@ -54,7 +54,7 @@ inline uint16_t Bswap16(uint16_t v) { return __builtin_bswap16(v); }
 void ApplyEndian(uint8_t* dst, const uint8_t* src, uint32_t length, uint32_t endian) {
   switch (endian) {
     case kEndian8in16:
-      for (uint32_t i = 0; i + 2 <= length; i += 2) {
+      for (uint32_t i = 0; i < (length & ~1u); i += 2) {
         uint16_t v;
         std::memcpy(&v, src + i, 2);
         v = Bswap16(v);
@@ -62,7 +62,7 @@ void ApplyEndian(uint8_t* dst, const uint8_t* src, uint32_t length, uint32_t end
       }
       break;
     case kEndian8in32:
-      for (uint32_t i = 0; i + 4 <= length; i += 4) {
+      for (uint32_t i = 0; i < (length & ~3u); i += 4) {
         uint32_t v;
         std::memcpy(&v, src + i, 4);
         v = Bswap32(v);
@@ -70,7 +70,7 @@ void ApplyEndian(uint8_t* dst, const uint8_t* src, uint32_t length, uint32_t end
       }
       break;
     case kEndian16in32:
-      for (uint32_t i = 0; i + 4 <= length; i += 4) {
+      for (uint32_t i = 0; i < (length & ~3u); i += 4) {
         uint32_t v;
         std::memcpy(&v, src + i, 4);
         v = (v >> 16) | (v << 16);
@@ -409,23 +409,21 @@ void GeometryCache::Convert(const Interpretation& how, const uint8_t* src, uint3
     ApplyEndian(tmp, src, whole, how.endian);
     std::memcpy(tmp + whole, src + whole, length - whole);
     uint32_t max_index = 0;
-    bool has_ffff = false;
     if (how.index32) {
-      for (uint32_t i = 0; i + 4 <= length; i += 4) {
+      for (uint32_t i = 0; i < whole; i += 4) {
         uint32_t v;
         std::memcpy(&v, tmp + i, 4);
         max_index = std::max(max_index, v);
       }
     } else {
-      for (uint32_t i = 0; i + 2 <= length; i += 2) {
+      for (uint32_t i = 0; i < whole; i += 2) {
         uint16_t v;
         std::memcpy(&v, tmp + i, 2);
-        has_ffff |= v == 0xFFFFu;
         max_index = std::max<uint32_t>(max_index, v);
       }
     }
     view.max_index = max_index;
-    view.has_ffff = has_ffff;
+    view.has_ffff = !how.index32 && max_index == 0xFFFFu;
   } else {
     SwapVertices(*how.plan, src, length, tmp);
     if (how.position_offset >= 0 && uint32_t(how.position_offset) + 12 <= length) {

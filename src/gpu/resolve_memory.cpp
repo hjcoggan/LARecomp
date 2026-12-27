@@ -1456,7 +1456,10 @@ void ResolveMemory::BeforeResolve(plume::RenderCommandList* list, const TextureK
       }
       overlap = true;
     }
-    pending_[kept++] = pending_[i];
+    if (kept != i) {
+      pending_[kept] = p;
+    }
+    ++kept;
   }
   pending_.resize(kept);
   if (overlap && !counters_) {
@@ -1503,7 +1506,8 @@ size_t ResolveMemory::Choose(Seed&& seed) {
   for (size_t i = pending_.size(); i-- > 0;) {
     const Pending& p = pending_[i];
     bool pick = seed(p);
-    if (!pick && p.first_page <= p.last_page) {
+    // Until the first seed, there are no newer chosen pages to intersect.
+    if (!pick && count != 0 && p.first_page <= p.last_page) {
       pick = BitsetAny(choose_l1_.data(), choose_l2_.data(), p.first_page, p.last_page);
       if (!pick && !choose_overflow_.empty()) {
         for (const PageSpan& s : choose_overflow_) {

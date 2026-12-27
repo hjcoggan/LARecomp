@@ -321,7 +321,9 @@ class Scene {
 
   // Everything a draw needs once its buffers and targets exist.
   struct PreparedDraw {
-    XenosState state;
+    explicit PreparedDraw(const XenosState& decoded) : state(decoded) {}
+    // Draw preparation and recording finish before the next draw updates state_memo_.
+    const XenosState& state;
     const ShaderStore::Entry* vs = nullptr;
     const ShaderStore::Entry* ps = nullptr;
     const InputLayout* input_layout = nullptr;
@@ -907,6 +909,10 @@ class Scene {
     uint8_t registers[guest::kRegisterWindowBytes] = {};
     uint32_t surfaces[guest::kSurfaceCount] = {};
     XenosState state;
+    bool scissor_valid = false;
+    uint32_t scissor_height = 0;
+    Scale scissor_scale;
+    plume::RenderRect scissor;
     bool formats_valid = false;
     plume::RenderFormat color_formats[kColorTargetCount] = {};
     plume::RenderFormat depth_format = plume::RenderFormat::UNKNOWN;

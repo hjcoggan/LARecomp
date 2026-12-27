@@ -496,8 +496,25 @@ void PresentPass::PrepareRamped(plume::RenderCommandList* list) {
       uint64_t(fit_.w) * fit_.h < 3ull * source_width_ * source_height_) {
     return;
   }
-  if (!passes_->EnsureOutputImage(output_fallback::Kind::kTarget, ramped_, source_width_, source_height_, kRampedFormat,
-                            "present gamma table")) {
+  auto* pipeline = ramped_pipeline_.get();
+  auto format = kRampedFormat;
+#if defined(__linux__) && defined(__aarch64__)
+  // A sub-native SDR front buffer stretched to the display reads four table-pass
+  // texels per output pixel. Reuse FSR1's half-width format and shader pipeline
+  // here only. FP16 rounds a normalized table entry by at most 1/4096.
+  if (!hdr_ && !extended_ && front_key_valid_ && source_width_ < front_key_.width &&
+      source_height_ < front_key_.height) {
+    if (!ramp_pipeline_) {
+      ramp_pipeline_ = passes_->CreatePipeline(*shader_, kIntermediateFormat, "present SDR gamma table");
+    }
+    if (ramp_pipeline_) {
+      pipeline = ramp_pipeline_.get();
+      format = kIntermediateFormat;
+    }
+  }
+#endif
+  if (!passes_->EnsureOutputImage(output_fallback::Kind::kTarget, ramped_, source_width_,
+                                  source_height_, format, "present gamma table")) {
     ++stats_.ramped_failed;
     return;
   }
@@ -513,7 +530,7 @@ void PresentPass::PrepareRamped(plume::RenderCommandList* list) {
   push.gap = source_gap_;
   push.ui = LayersUi();
   push.ui_alpha = LayersAlpha();
-  passes_->DrawInto(list, ramped_, ramped_pipeline_.get(), &push, sizeof(push));
+  passes_->DrawInto(list, ramped_, pipeline, &push, sizeof(push));
   route_ = Route::kRamped;
   ++stats_.ramped;
 }
@@ -860,7 +877,8 @@ bool PresentPass::FsrPipelinesReady() {
 
 void PresentPass::AdoptFsrPipelines() {
   FsrMade& made = fsr_made_;
-  if (made.ramp) ramp_pipeline_ = std::move(made.ramp);
+  // The SDR stretch may already have the same pipeline in flight.
+  if (made.ramp && !ramp_pipeline_) ramp_pipeline_ = std::move(made.ramp);
   if (made.easu) easu_pipeline_ = std::move(made.easu);
   if (made.rcas_offscreen) rcas_offscreen_pipeline_ = std::move(made.rcas_offscreen);
   if (made.rcas) outputs_[made.rcas_hdr ? 1 : 0].rcas_pipeline = std::move(made.rcas);

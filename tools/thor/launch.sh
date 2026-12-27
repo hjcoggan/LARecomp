@@ -48,13 +48,13 @@ if [[ ${LARECOMP_MOBILE:-1} == 1 ]]; then
         mobile_fps=30
         mobile_scale=0.75
     else
-        # Measured on the Thor (attract mode, ~50 s): 1.0 scale is ~free vs
-        # 0.75 (fan ~3,000 RPM either way) because the CPU, not the GPU, is
-        # the limit; 40 FPS at 1.0 scale holds its cap at ~3,550 RPM / 72 C,
-        # 45 FPS at ~3,850 RPM / 73 C, 30 FPS at ~3,000 RPM / 67 C. Override
-        # with LARECOMP_SCALE / a trailing --larecomp.fps_limit.
-        mobile_fps=40
-        mobile_scale=1.0
+        # Measured on the Thor (Linux ARM64, FP16 gamma present, motion blur
+        # off, frame_limit_spin=false, LARECOMP_CPUS=0-6): 0.6x (768x432) hits
+        # 59.5-61.0 FPS on heavy 3rd St (3,450-4,090d) and wet/night (2,860-2,910d)
+        # scenes at ~3,079-3,154 RPM, ~62-66 C on wet/night and 0 frames >2x.
+        # Override with LARECOMP_SCALE / a trailing --larecomp.fps_limit.
+        mobile_fps=60
+        mobile_scale=0.6
     fi
     mobile=(
         --larecomp.fps_limit=$mobile_fps
@@ -68,6 +68,8 @@ if [[ ${LARECOMP_MOBILE:-1} == 1 ]]; then
         --larecomp.mcla_gpu_ssr=off
         --larecomp.mcla_gpu_volumetrics=off
         --larecomp.perf_fast_vehicle_shadows=true
+        --larecomp.disable_motion_blur=true
+        --larecomp.frame_limit_spin=false
     )
 fi
 exec ./larecomp --game_data_root="$MCLA_GAME_DATA" --larecomp.shader_pack_threads=3 "${mobile[@]}" "$@"
