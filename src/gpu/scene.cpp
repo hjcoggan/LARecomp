@@ -3066,10 +3066,11 @@ void Scene::FillTextureTables(const DrawView& view, uint32_t fetch_mask, uint32_
     if (!raw_fetch_keys) {
       view.FetchGroup(slot, dwords);
     }
+    // Reject unrelated entries before probing the page generation table.
     const auto holds = [&](const FetchMemo& m) {
       return m.epoch == textures_->epoch() && (m.frame == 0 || m.frame == frame_serial_) &&
-             m.generation == textures_->ProductGeneration(m.page) && m.scale == scale &&
-             m.bias == bias && m.surface_pixel_fetch == surface_pixel_fetch && m.key.Matches(key);
+             m.scale == scale && m.bias == bias && m.surface_pixel_fetch == surface_pixel_fetch &&
+             m.key.Matches(key) && m.generation == textures_->ProductGeneration(m.page);
     };
     // The slot's last entry first, then the set.
     FetchMemo* hit = nullptr;

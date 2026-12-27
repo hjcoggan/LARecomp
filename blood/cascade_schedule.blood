@@ -1,0 +1,168 @@
+/// Far sun-shadow cache policy. Return codes follow cascade_schedule::Reason.
+namespace cascade_schedule
+
+@export("la_cascade_period")
+pub fn la_cascade_period(c: u32) -> u32 {
+    if c == 4 { 4 } else if c == 3 { 2 } else { 1 }
+}
+
+@export("la_cascade_tile_bit")
+pub fn la_cascade_tile_bit(c: u32) -> u32 {
+    if c >= 1 && c <= 4 { 1 << (c - 1) } else { 0 }
+}
+
+priv fn width(c: u32) -> f32 {
+    if c == 3 { 47.6 } else { 95.2 }
+}
+
+priv fn squared(x: f32, y: f32, z: f32) -> f32 {
+    x * x + y * y + z * z
+}
+
+priv fn delta(a: [f32], b: [f32], i: u64) -> f32 {
+    squared(a[i] - b[i], a[i+1] - b[i+1], a[i+2] - b[i+2])
+}
+
+priv fn dot(a: [f32], b: [f32], i: u64) -> f32 {
+    a[i] * b[i] + a[i+1] * b[i+1] + a[i+2] * b[i+2]
+}
+
+/// Five words per caster: id, last cascade, and three position bit patterns.
+priv fn changed(c: u32, old: [u32], now: [u32]) -> bool {
+    if old.len() % 5 != 0 || now.len() % 5 != 0 { return true }
+    let texel = width(c) / 640.0
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < old.len() {
+        if old[i+1] >= c { count += 1 }
+        i += 5
+    }
+    i = 0
+    while i < now.len() {
+        if now[i+1] >= c {
+            if count == 0 { return true }
+            count -= 1
+            let j: u64 = 0
+            while j < old.len() && (old[j] != now[i] || old[j+1] < c) { j += 5 }
+            if j == old.len() { return true }
+            let distance = squared(
+                f32.from_bits(now[i+2]) - f32.from_bits(old[j+2]),
+                f32.from_bits(now[i+3]) - f32.from_bits(old[j+3]),
+                f32.from_bits(now[i+4]) - f32.from_bits(old[j+4]))
+            if !(distance <= texel * texel) { return true }
+        }
+        i += 5
+    }
+    count != 0
+}
+
+/// Views: eye, forward, heading, sun, fit[8], up, stable_far.
+/// Flags: valid, cut, hour_jump, weather, incomplete for old then current.
+@export("la_cascade_decide")
+pub fn la_cascade_decide(c: u32, age: u64, a: [f32], b: [f32], flags: [u32],
+                         old: [u32], now: [u32]) -> u32 {
+    if a.len() != 24 || b.len() != 24 || flags.len() != 10 { return 1 }
+    if flags[0] == 0 || flags[5] == 0 { return 1 }
+    if flags[1] != flags[6] { return 6 }
+    if flags[2] != flags[7] || flags[3] != flags[8] || delta(a, b, 9) > 0.00001903856 { return 5 }
+    let i: u64 = 12
+    while i < 20 {
+        if a[i] != b[i] { return 7 }
+        i += 1
+    }
+    if a[23] != b[23] { return 7 }
+    let distance = delta(a, b, 0)
+    let forward = dot(a, b, 3)
+    if b[23] > 0.0 {
+        if (a[10].abs() < 0.99) != (b[10].abs() < 0.99) { return 5 }
+        let travel = distance.sqrt().to_f64()
+        if travel > 3.0 { return 3 }
+        // Preserve std::min/max operand order for unordered comparisons.
+        let up = dot(a, b, 20)
+        let cosine = if up < forward { up } else { forward }
+        let chord = 2.0f64 - 2.0f64 * cosine.to_f64()
+        let rotation = if chord > 0.0 { chord.sqrt() } else { 0.0 }
+        let lever = b[23].to_f64()
+        if !(travel + lever * rotation <= 3.0 + 0.070 * lever) { return 4 }
+    } else {
+        let budget = width(c) / 64.0
+        if distance > budget * budget { return 3 }
+        if dot(a, b, 6) < 0.998629535 || forward < 0.998629535 { return 4 }
+    }
+    if flags[4] != 0 || flags[9] != 0 || changed(c, old, now) { return 8 }
+    if age >= la_cascade_period(c).to_u64() { 2 } else { 0 }
+}
+
+test "cascade masks, cadence and invalidation precedence" {
+    assert la_cascade_period(3) == 2 && la_cascade_period(4) == 4
+    assert la_cascade_tile_bit(0) == 0 && la_cascade_tile_bit(4) == 8
+    assert la_cascade_tile_bit(257) == 0
+    let a: [f32; 24] = [0.0; 24]
+    a[3] = 1.0
+    a[6] = 1.0
+    a[20] = 1.0
+    let b = a
+    let f: [u32; 10] = [0; 10]
+    let p: [u32; 5] = [42, 4, 0, 0, 0]
+    assert la_cascade_decide(3, 2, a, b, f, p, p) == 1
+    f[0] = 1
+    f[5] = 1
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 0
+    assert la_cascade_decide(3, 2, a, b, f, p, p) == 2
+    f[6] = 1
+    assert la_cascade_decide(3, 2, a, b, f, p, p) == 6
+    f[6] = 0
+    f[7] = 1
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 5
+    f[7] = 0
+    f[8] = 1
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 5
+    f[8] = 0
+    b[9] = 0.01
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 5
+    b[9] = 0.0
+    b[12] = f32.NAN
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 7
+    b[12] = 0.0
+    b[0] = 1.0
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 3
+    b[0] = 0.0
+    b[6] = 0.9
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 4
+    a[23] = 100.0
+    b[23] = 100.0
+    b[0] = 3.0
+    assert la_cascade_decide(4, 3, a, b, f, p, p) == 0
+    b[20] = 0.9
+    assert la_cascade_decide(4, 3, a, b, f, p, p) == 4
+    b[20] = 1.0
+    let q: [u32; 5] = [42, 4, 0x7fc00000, 0, 0]
+    assert la_cascade_decide(4, 4, a, b, f, p, q) == 8
+    q[1] = 3
+    assert changed(4, p, q)
+    assert !changed(4, q, q)
+    f[9] = 1
+    assert la_cascade_decide(4, 1, a, b, f, p, p) == 8
+}
+
+test "inclusive caster texel and stable travel limits" {
+    let p: [u32; 5] = [1, 4, 0, 0, 0]
+    let q = p
+    q[2] = (width(3) / 640.0).to_bits()
+    assert !changed(3, p, q)
+    q[2] += 1
+    assert changed(3, p, q)
+    assert !changed(4, p, q)
+    let a: [f32; 24] = [0.0; 24]
+    a[3] = 1.0
+    a[20] = 1.0
+    a[23] = 80.0
+    let b = a
+    let f: [u32; 10] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    b[0] = 3.0
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 0
+    b[0] = 3.001
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 3
+    b[0] = f32.NAN
+    assert la_cascade_decide(3, 1, a, b, f, p, p) == 4
+}

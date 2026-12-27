@@ -1,6 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#if defined(LARECOMP_BLOOD)
+#include <bit>
+#include <type_traits>
+#include "la_blood.h"
+#endif
 #include <cmath>
 #include <cstdint>
 
@@ -18,9 +24,16 @@ constexpr uint8_t Cascade(uint32_t phase) {
     default: return 0;
   }
 }
-constexpr uint32_t Period(uint8_t cascade) {
+constexpr uint32_t ReferencePeriod(uint8_t cascade) {
   return cascade == 4 ? 4 : cascade == 3 ? 2 : 1;
 }
+constexpr uint32_t Period(uint8_t cascade) {
+#if defined(LARECOMP_BLOOD)
+  if (!std::is_constant_evaluated()) return la_cascade_period(cascade);
+#endif
+  return ReferencePeriod(cascade);
+}
+// Keep the per-draw mask inline. Tile address lookup uses the Blood export.
 constexpr unsigned TileBit(uint32_t cascade) {
   return cascade >= 1 && cascade <= 4 ? 1u << (cascade - 1) : 0u;
 }
@@ -38,7 +51,11 @@ struct TileAddresses {
 };
 template <typename ReadU32>
 TileAddresses ReadTileAddresses(uint32_t manager, uint8_t cascade, ReadU32 read) {
+#if defined(LARECOMP_BLOOD)
+  if (!GuestPointer(manager) || !la_cascade_tile_bit(cascade)) return {};
+#else
   if (!GuestPointer(manager) || !TileBit(cascade)) return {};
+#endif
   const uint32_t viewports = read(manager + 16);
   const uint32_t tiles = read(manager + 24);
   if (!GuestPointer(viewports) || !GuestPointer(tiles)) return {};
@@ -128,7 +145,7 @@ inline bool CasterChanged(uint8_t cascade, const Casters& old, const Casters& no
 
 enum class Reason { kHold, kCold, kCadence, kTravel, kTurn, kLight, kCut, kFit, kCaster, kCount };
 
-inline Reason Decide(uint8_t cascade, uint64_t age, const View& old, const View& now,
+inline Reason ReferenceDecide(uint8_t cascade, uint64_t age, const View& old, const View& now,
                      const Casters& old_casters, const Casters& casters) {
   if (!old.valid || !now.valid) return Reason::kCold;
   if (old.cut != now.cut) return Reason::kCut;
@@ -152,8 +169,52 @@ inline Reason Decide(uint8_t cascade, uint64_t age, const View& old, const View&
         Dot(old.forward, now.forward) < 0.998629535f) return Reason::kTurn;
   }
   if (CasterChanged(cascade, old_casters, casters)) return Reason::kCaster;
-  if (age >= Period(cascade)) return Reason::kCadence;
+  if (age >= ReferencePeriod(cascade)) return Reason::kCadence;
   return Reason::kHold;
+}
+
+#if defined(LARECOMP_BLOOD)
+// Match cascade_schedule.blood without relying on host padding or aliasing.
+inline std::array<float, 24> PackView(const View& v) {
+  std::array<float, 24> data;
+  std::copy_n(v.eye.begin(), 3, data.begin());
+  std::copy_n(v.forward.begin(), 3, data.begin() + 3);
+  std::copy_n(v.heading.begin(), 3, data.begin() + 6);
+  std::copy_n(v.sun.begin(), 3, data.begin() + 9);
+  std::copy_n(v.fit.begin(), 8, data.begin() + 12);
+  std::copy_n(v.up.begin(), 3, data.begin() + 20);
+  data[23] = v.stable_far;
+  return data;
+}
+
+struct PackedCasters {
+  uint32_t words[5 * std::tuple_size_v<decltype(Casters::items)>];
+  size_t size = 0;
+
+  explicit PackedCasters(const Casters& casters) {
+    for (unsigned i = 0; i < casters.count; ++i) {
+      const auto& caster = casters.items[i];
+      words[size++] = caster.id;
+      words[size++] = caster.last_cascade;
+      for (float x : caster.position) words[size++] = std::bit_cast<uint32_t>(x);
+    }
+  }
+};
+#endif
+
+inline Reason Decide(uint8_t cascade, uint64_t age, const View& old, const View& now,
+                     const Casters& old_casters, const Casters& casters) {
+#if defined(LARECOMP_BLOOD)
+  const auto a = PackView(old), b = PackView(now);
+  const uint32_t flags[] = {old.valid, old.cut, old.hour_jump, uint32_t(old.weather), old_casters.incomplete,
+                            now.valid, now.cut, now.hour_jump, uint32_t(now.weather), casters.incomplete};
+  const PackedCasters before(old_casters), after(casters);
+  return static_cast<Reason>(la_cascade_decide(cascade, age, a.data(), a.size(), b.data(), b.size(),
+                                               flags, std::size(flags), before.words, before.size,
+                                               after.words, after.size));
+#else
+  return ReferenceDecide(cascade, age, old, now, old_casters, casters);
+#endif
 }
 
 inline constexpr std::array kDrawLabels = {

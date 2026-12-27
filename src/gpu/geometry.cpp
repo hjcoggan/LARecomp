@@ -10,6 +10,10 @@
 
 #include "cpu_timing.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -108,7 +112,32 @@ void SwapVertices(const StreamPlan& plan, const uint8_t* src, uint32_t length, u
     }
   }
   const uint32_t vertices = length / stride;
-  for (uint32_t v = 0; v < vertices; ++v) {
+  uint32_t v = 0;
+#if defined(__ARM_NEON)
+  // Reuse one shuffle per 16 bytes across a batch of mixed-width vertices.
+  // A lone halfword can shift subsequent swaps across a vector boundary.
+  if (vertices >= 8 && stride % 16 == 0 && stride <= 64) {
+    uint8_t shuffle[64];
+    uint32_t p = 0;
+    while (p < stride) {
+      const uint32_t width = unit[p] == 2 ? 2 : 4;
+      if (p % 16 + width > 16) break;
+      for (uint32_t b = 0; b < width; ++b) {
+        shuffle[p + b] = uint8_t(p % 16 + width - 1 - b);
+      }
+      p += width;
+    }
+    if (p == stride) {
+      for (; v < vertices; ++v) {
+        for (uint32_t offset = 0; offset < stride; offset += 16) {
+          const size_t pos = size_t(v) * stride + offset;
+          vst1q_u8(dst + pos, vqtbl1q_u8(vld1q_u8(src + pos), vld1q_u8(shuffle + offset)));
+        }
+      }
+    }
+  }
+#endif
+  for (; v < vertices; ++v) {
     const uint8_t* s = src + size_t(v) * stride;
     uint8_t* d = dst + size_t(v) * stride;
     uint32_t p = 0;

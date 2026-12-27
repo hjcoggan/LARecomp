@@ -2196,6 +2196,14 @@ else()
             include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchDlssLinux.cmake")
         endif()
         add_subdirectory(src/gpu)
+        if(TARGET la_blood)
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/mc_engine/hooks/cascade_schedule.cpp"
+                APPEND PROPERTY COMPILE_DEFINITIONS LARECOMP_BLOOD=1)
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/mc_engine/hooks/cascade_schedule.cpp"
+                APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
+            add_dependencies(larecomp la_blood_build)
+            target_link_libraries(larecomp PRIVATE $<LINK_ONLY:la_blood>)
+        endif()
         # Machine facts use the renderer's backend headers and provider build flags.
         if(NOT LARECOMP_PUBLIC_ARCHIVE_ONLY AND NOT LARECOMP_PUBLIC_ARCHIVE)
             target_sources(larecomp_gpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/machine_facts/gpu_facts.cpp")
