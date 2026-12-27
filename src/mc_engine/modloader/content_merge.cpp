@@ -7,6 +7,8 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
+#include <unordered_map>
 
 namespace mc::modloader::merge {
 
@@ -219,11 +221,22 @@ bool MergeStringTable(const Bytes* stock, const Bytes& under, const Bytes& over,
 bool MergeSampleList(const Bytes& under, const Bytes& over, Bytes& out, std::string& error) {
     std::vector<Sample> below, above;
     if (!ParseSamples(under, below, error) || !ParseSamples(over, above, error)) return false;
+    // Reserve upfront so string_view keys pointing into below[i].id never dangle
+    // on push_back; on replacement only text is moved so id storage stays intact.
+    const size_t total = below.size() + above.size();
+    below.reserve(total);
+    std::unordered_map<std::string_view, size_t> index;
+    index.reserve(total);
+    for (size_t i = 0; i < below.size(); ++i) index.try_emplace(below[i].id, i);
     for (Sample& sample : above) {
-        const auto same = std::find_if(below.begin(), below.end(),
-                                       [&](const Sample& s) { return s.id == sample.id; });
-        if (same != below.end()) *same = std::move(sample);
-        else below.push_back(std::move(sample));
+        const auto found = index.find(sample.id);
+        if (found != index.end()) {
+            below[found->second].text = std::move(sample.text);
+        } else {
+            const size_t idx = below.size();
+            below.push_back(std::move(sample));
+            index.emplace(below[idx].id, idx);
+        }
     }
     std::string text;
     for (const Sample& sample : below) text += sample.text + "\r\n";
