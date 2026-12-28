@@ -1092,6 +1092,35 @@ bool ResolveMemory::TouchPages(const TextureLevelStorage& storage, uint32_t bpb_
     // A 32x32 tile sits in one page (8 and 16 bpp share a page with 3 and 1
     // other tiles), or in two whole pages at 64 bpp.
     const uint32_t tile_bytes = 1024u << bpb_log2;
+    // At 32 and 64 bpp each tile owns one or two consecutive pages.
+    // Fill complete tile rows in runs when the pitch prevents overlap and
+    // the last tile fits both the offset and storage. Keep the per-tile
+    // checks below for clipped storage (MarkInherited uses partial results).
+    if ((bpb_log2 == 2 || bpb_log2 == 3) && sx0 >= 0 && sy0 >= 0 && sx0 < sx1 &&
+        sy0 < sy1 && uint32_t(sx1) <= pitch && pitch <= UINT32_MAX - 31) {
+      const uint32_t pages_per_tile = tile_bytes >> kPageShift;
+      const uint32_t stride = ((pitch + 31) >> 5) * pages_per_tile;
+      const uint32_t left = (sx0 >> 5) * pages_per_tile;
+      const uint32_t right = (((sx1 - 1) >> 5) + 1) * pages_per_tile;
+      const uint32_t last_row = (sy1 - 1) >> 5;
+      const uint64_t end = uint64_t(last_row) * stride + right;
+      if (end <= page_span && end <= (uint64_t(1) << (32 - kPageShift))) {
+        const uint32_t full_left = left + ((sx0 & 31) ? pages_per_tile : 0);
+        const uint32_t full_right = (sx1 >> 5) * pages_per_tile;
+        for (uint32_t row = sy0 >> 5; row <= last_row; ++row) {
+          auto base = touched_.begin() + row * stride;
+          if (row * 32 < uint32_t(sy0) || row * 32 + 32 > uint32_t(sy1) ||
+              full_left >= full_right) {
+            std::fill(base + left, base + right, std::pair{1u, 0u});
+          } else {
+            std::fill(base + left, base + full_left, std::pair{1u, 0u});
+            std::fill(base + full_left, base + full_right, std::pair{1u, kPageBytes});
+            std::fill(base + full_right, base + right, std::pair{1u, 0u});
+          }
+        }
+        return true;
+      }
+    }
     // At 32 or 64 bpp, a tile origin has no micro bits and its macro
     // offset is a multiple of 512 before the final shift by three. Adjacent
     // tile origins therefore advance by tile_bytes, even across a page.

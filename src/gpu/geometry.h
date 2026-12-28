@@ -187,6 +187,13 @@ class GeometryCache {
     uint32_t max_index = 0;       // index views: largest index of the copy
     bool has_ffff = false;        // 16-bit index views: a 0xFFFF in the copy
 
+    // Only a current ring hit can bypass the guest read in hashed mode.
+    bool HashedRingHit(uint64_t frame, plume::RenderBufferReference* ref) const {
+      if (ring_frame != frame) return false;
+      *ref = ring.reference();
+      return true;
+    }
+
     bool WatchedHit(uint64_t version, uint64_t frame, plume::RenderBufferReference* ref) const {
       if (device && device_version == version) {
         *ref = device.reference();
@@ -278,7 +285,7 @@ class GeometryCache {
   void Convert(const Interpretation& how, const uint8_t* src, uint32_t length, uint8_t* dst,
                View& view);
   bool GeneratedIndices(PrimitiveConversion conversion, uint32_t count,
-                        plume::RenderBufferReference* ref);
+                        uint32_t needed, plume::RenderBufferReference* ref);
   bool StreamSource(const DrawView& view, const StreamPlan& plan, uint32_t* address,
                     uint32_t* size, Result* failure, std::string* detail);
   bool SynthesizeRects(const DrawView& view, const uint8_t* be, uint32_t vertices,

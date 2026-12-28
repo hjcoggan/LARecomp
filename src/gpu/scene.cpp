@@ -3286,6 +3286,11 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
   auto reuse = [](auto& recent, const auto& bank, uint64_t version, uint64_t& uploaded,
                   UploadSpan& span, uint64_t& hash) {
     if (uploaded == version) return true;
+    if (const UploadSpan hit = recent.FindSequential(bank)) {
+      span = hit;
+      uploaded = version;
+      return true;
+    }
     hash = XXH3_64bits(bank.data(), bank.size());
     const UploadSpan hit = recent.Find(bank, hash);
     if (!hit) return false;
@@ -3337,14 +3342,16 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
   if (d.shared_constants) {
     return true;
   }
-  // Small shared blocks usually match or differ early. Skip hashing them.
-  d.shared_constants = recent_shared_.Find(shared, 0);
+  d.shared_constants = recent_shared_.FindSequential(shared);
+  if (d.shared_constants) return true;
+  const uint64_t shared_hash = XXH3_64bits(&shared, sizeof(shared));
+  d.shared_constants = recent_shared_.Find(shared, shared_hash);
   if (!d.shared_constants) {
     UploadSpan span = upload_->Allocate(slot_, sizeof(SharedConstants), kConstantAlignment);
     if (!span) {
       return false;
     }
-    auto& shadow = recent_shared_.Insert(span, 0);
+    auto& shadow = recent_shared_.Insert(span, shared_hash);
 #if defined(__clang__) && defined(__aarch64__)
     // Fan each chunk out to both destinations while it is still in registers.
     // Earlier draws retain their entire span, even when only one slot changed.

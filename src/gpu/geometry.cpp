@@ -579,7 +579,7 @@ void GeometryCache::Convert(const Interpretation& how, const uint8_t* src, uint3
 bool GeometryCache::UseView(uint32_t start, uint32_t length, const Interpretation& how,
                             plume::RenderBufferReference* ref, View** out_view,
                             Result* failure) {
-  // The usual single-interpretation watched hit needs neither the miss path's
+  // The usual single-interpretation cache hit needs neither the miss path's
   // stack frame nor a view search. Keep profiling and all transitions together
   // on the full path. DrainInvalidations has already advanced written versions.
   if (!profile_) {
@@ -587,9 +587,11 @@ bool GeometryCache::UseView(uint32_t start, uint32_t length, const Interpretatio
     const RecentRegion& recent = Recent(key);
     if (recent.key == key && recent.id != RegionIndex::kNone) {
       Region& r = regions_[recent.id];
-      if (r.mode == Mode::kWatched && !r.views.empty()) {
+      if (!r.views.empty()) {
         View& v = r.views.front();
-        if (v.interpretation == how.Key() && v.WatchedHit(r.version, frame_, ref)) {
+        if (v.interpretation == how.Key() &&
+            (r.mode == Mode::kWatched ? v.WatchedHit(r.version, frame_, ref)
+                                      : v.HashedRingHit(frame_, ref))) {
           r.BeginUse(frame_);
           *out_view = &v;
           return true;
@@ -699,10 +701,7 @@ bool GeometryCache::UseViewSlow(uint32_t start, uint32_t length, const Interpret
   }
 
   // Hashed mode.
-  if (v.ring_frame == frame_) {
-    *ref = v.ring.reference();
-    return true;
-  }
+  if (v.HashedRingHit(frame_, ref)) return true;
   const uint8_t* src = memory_->Read(start, length);
   if (!src) {
     *failure = Result::kUnreadable;
@@ -773,11 +772,7 @@ bool GeometryCache::UseViewSlow(uint32_t start, uint32_t length, const Interpret
 // ---------------------------------------------------------------------------
 
 bool GeometryCache::GeneratedIndices(PrimitiveConversion conversion, uint32_t count,
-                                     plume::RenderBufferReference* ref) {
-  const uint32_t needed = ConvertedIndexCount(conversion, count);
-  if (needed == 0) {
-    return false;
-  }
+                                     uint32_t needed, plume::RenderBufferReference* ref) {
   if (conversion == PrimitiveConversion::kLineLoop) {
     // The closing index depends on the count: not a prefix pattern.
     UploadSpan span = Ring(uint64_t(needed) * 4, kIndexAlignment);
@@ -830,7 +825,7 @@ bool GeometryCache::ReadIndices(uint32_t address, uint32_t count, bool index32,
     *failure = Result::kUnreadable;
     return false;
   }
-  scratch_indices_.resize(count);
+  if (scratch_indices_.size() < count) scratch_indices_.resize(count);
   scratch_bytes_.resize(size_t(count) * size);
   ApplyEndian(scratch_bytes_.data(), src, count * size, endian);
   for (uint32_t i = 0; i < count; ++i) {
@@ -1316,11 +1311,11 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
       }
       plume::RenderBufferReference ref;
       const PrimitiveConversion pattern = computed_fetch ? PrimitiveConversion::kQuadList : conversion;
-      if (!GeneratedIndices(pattern, r.count, &ref)) {
-        return ConvertedIndexCount(pattern, r.count) == 0 ? Result::kEmpty : Result::kUpload;
-      }
+      const uint32_t needed = ConvertedIndexCount(pattern, r.count);
+      if (!needed) return Result::kEmpty;
+      if (!GeneratedIndices(pattern, r.count, needed, &ref)) return Result::kUpload;
       out.indexed = true;
-      out.count = ConvertedIndexCount(pattern, r.count);
+      out.count = needed;
       out.index_view = plume::RenderIndexBufferView(ref, out.count * 4, plume::RenderFormat::R32_UINT);
       out.first = 0;
       // Host-made vertex buffers (inline, rectangles, folds) start at 0; an
@@ -1387,7 +1382,8 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
           return failure;
         }
         const bool triangles = primitive.topology == plume::RenderPrimitiveTopology::TRIANGLE_STRIP;
-        scratch_converted_.resize(size_t(r.count) * 3);
+        const size_t capacity = size_t(r.count) * 3;
+        if (scratch_converted_.size() < capacity) scratch_converted_.resize(capacity);
         const uint32_t n = StripToList(triangles, scratch_indices_.data(), r.count, reset,
                                        reset_index, scratch_converted_.data());
         if (n == 0) {
@@ -1421,10 +1417,31 @@ GeometryCache::Result GeometryCache::PrepareDraw(const DrawView& view, const Xen
       if (!span) {
         return Result::kUpload;
       }
-      // ConvertIndices reads what it writes: never in the ring (geometry.h).
-      scratch_converted_.resize(n);
-      ConvertIndices(conversion, scratch_indices_.data(), r.count, scratch_converted_.data());
-      std::memcpy(span.cpu, scratch_converted_.data(), size_t(n) * 4);
+      // Map topology.cpp's quad and fan patterns directly from cached
+      // indices. Only sequential stores touch the write-combined ring.
+      const uint32_t* in = scratch_indices_.data();
+      auto* dst = reinterpret_cast<uint32_t*>(span.cpu);
+      if (conversion == PrimitiveConversion::kQuadList) {
+        for (uint32_t q = 0; q < r.count / 4; ++q, in += 4, dst += 6) {
+          dst[0] = in[0];
+          dst[1] = in[1];
+          dst[2] = in[3];
+          dst[3] = in[3];
+          dst[4] = in[1];
+          dst[5] = in[2];
+        }
+      } else if (conversion == PrimitiveConversion::kTriangleFan) {
+        for (uint32_t i = 1; i < r.count - 1; ++i, dst += 3) {
+          dst[0] = in[0];
+          dst[1] = in[i];
+          dst[2] = in[i + 1];
+        }
+      } else {
+        // ConvertIndices reads what it writes: never in the ring.
+        if (scratch_converted_.size() < n) scratch_converted_.resize(n);
+        ConvertIndices(conversion, in, r.count, scratch_converted_.data());
+        std::memcpy(dst, scratch_converted_.data(), size_t(n) * 4);
+      }
       stats_.host_made_bytes += uint64_t(n) * 4;
       out.indexed = true;
       out.count = n;

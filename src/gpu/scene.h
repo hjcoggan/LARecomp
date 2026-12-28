@@ -701,21 +701,42 @@ class Scene {
       UploadSpan span;
       uint64_t hash;
     };
-    std::array<Entry, 8> entries;
+    std::array<Entry, 64> entries;
+    // Two one-based FIFO slot IDs per bucket. A stale ID after wrap is
+    // harmless: both the full hash and the bytes must still match.
+    std::array<std::array<uint8_t, 2>, 512> buckets{};
     size_t count = 0, next = 0, last = 0;
-    void Reset() { count = next = last = 0; }
+    void Reset() {
+      count = next = last = 0;
+      buckets = {};
+    }
+    // Blocks often repeat or cycle in insertion order. Avoid hashing
+    // either prediction, even when the cycle fills the cache.
+    UploadSpan FindSequential(const Block& block) {
+      if (count && std::memcmp(&entries[last].bytes, &block, sizeof(block)) == 0)
+        return entries[last].span;
+      const size_t successor = last + 1 == count ? 0 : last + 1;
+      if (count > 1 && std::memcmp(&entries[successor].bytes, &block, sizeof(block)) == 0) {
+        last = successor;
+        return entries[last].span;
+      }
+      return {};
+    }
     UploadSpan Find(const Block& block, uint64_t hash) {
-      for (size_t i = 0; i < count; ++i) {
-        const size_t index = last + i < count ? last + i : last + i - count;
-        const Entry& entry = entries[index];
+      for (uint8_t id : buckets[hash % buckets.size()]) {
+        if (!id) break;
+        const Entry& entry = entries[id - 1];
         if (entry.hash == hash && std::memcmp(&entry.bytes, &block, sizeof(block)) == 0) {
-          last = index;
+          last = id - 1;
           return entry.span;
         }
       }
       return {};
     }
     Block& Insert(UploadSpan span, uint64_t hash) {
+      auto& bucket = buckets[hash % buckets.size()];
+      bucket[1] = bucket[0];
+      bucket[0] = static_cast<uint8_t>(next + 1);
       last = next;
       next = (next + 1) % entries.size();
       if (count < entries.size()) ++count;
