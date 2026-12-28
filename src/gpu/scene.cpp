@@ -1916,23 +1916,23 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
 
   // Targets. Depth only: no colour target and no pixel shader (pipelines.h).
   const bool depth_only = s.mode.edram_mode == xe::EDRAMMode::kDepthOnly;
-  bool any_color = false;
-  if (!depth_only) {
-    for (const ColorTargetState& t : s.color) {
-      any_color |= t.bound;
+  // A valid format set already passed the no-target check for this state.
+  if (!memo.formats_valid) {
+    if (!s.depth_bound) {
+      bool any_color = false;
+      if (!depth_only) {
+        for (const ColorTargetState& t : s.color) {
+          any_color |= t.bound;
+        }
+      }
+      if (!any_color) {
+        *no_effect = true;
+        *no_effect_reason = NoEffect::kNoTarget;
+        return Skip::kCount;
+      }
     }
-  }
-  if (!any_color && !s.depth_bound) {
-    *no_effect = true;
-    *no_effect_reason = NoEffect::kNoTarget;
-    return Skip::kCount;
-  }
-  plume::RenderFormat color_formats[kColorTargetCount] = {};
-  plume::RenderFormat depth_format = plume::RenderFormat::UNKNOWN;
-  if (state_same && memo.formats_valid) {
-    std::memcpy(color_formats, memo.color_formats, sizeof(color_formats));
-    depth_format = memo.depth_format;
-  } else {
+    std::fill_n(memo.color_formats, kColorTargetCount, plume::RenderFormat::UNKNOWN);
+    memo.depth_format = plume::RenderFormat::UNKNOWN;
     if (!depth_only) {
       for (uint32_t i = 0; i < kColorTargetCount; ++i) {
         if (!s.color[i].bound) {
@@ -1943,7 +1943,7 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
           *detail = std::format("RT{} {} ({})", i, m.guest_name, format::StatusName(m.status));
           return Skip::kTargetFormat;
         }
-        color_formats[i] = m.format;
+        memo.color_formats[i] = m.format;
       }
     }
     if (s.depth_bound) {
@@ -1952,10 +1952,8 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
         *detail = std::format("depth {} ({})", m.guest_name, format::StatusName(m.status));
         return Skip::kTargetFormat;
       }
-      depth_format = m.format;
+      memo.depth_format = m.format;
     }
-    std::memcpy(memo.color_formats, color_formats, sizeof(color_formats));
-    memo.depth_format = depth_format;
     memo.formats_valid = true;
   }
   Lap(Stage::kDecode);
@@ -2066,8 +2064,8 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
     d.bias = memo.bias;
     key_result = KeyResult::kOk;
   } else {
-    key_result = pipelines_->BuildKey(s, inputs, d.geometry.topology, polygonal, color_formats,
-                                      depth_format, d.key, d.bias);
+    key_result = pipelines_->BuildKey(s, inputs, d.geometry.topology, polygonal,
+                                      memo.color_formats, memo.depth_format, d.key, d.bias);
     if (key_result == KeyResult::kOk) {
       memo.key_valid = true;
       memo.key_vs = d.vs;

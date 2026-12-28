@@ -147,8 +147,12 @@ uint64_t g_planner_use = 0;  // counts the queue calls that reach the table (g_p
 
 Planner* FindPlanner(uint32_t planner, Planner** free_slot) {  // g_planner_mutex held
     for (Planner& p : g_planners) {
-        if (p.valid && p.key == planner) return &p;
-        if (!p.valid && free_slot && !*free_slot) *free_slot = &p;
+        // Both insertion paths fill the first unused slot. Eviction replaces a live slot in place.
+        if (!p.valid) {
+            *free_slot = &p;
+            break;
+        }
+        if (p.key == planner) return &p;
     }
     return nullptr;
 }

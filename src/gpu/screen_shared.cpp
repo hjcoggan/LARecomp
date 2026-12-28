@@ -175,11 +175,14 @@ void ScreenShared::BeginFrame(uint64_t frame_serial) {
   extract_ = larecomp::settings::mcla_gpu_screen_extract.Get();  // live: the A/B between the owner's recording and the AO's own (screen_shared.h)
   hiz_fused_ = larecomp::settings::mcla_gpu_screen_hiz_fused.Get();  // Live: the A/B between the fused Hi-Z and the separate passes
   hiz_made_ = 0;
-  // The frame is empty until the AO's depth chain publishes it.
-  frame_ = screen::ScreenFrame{};
+  // Only successful publication or capture populates these records.
+  // After an idle frame both are still empty apart from their serials.
+  if (published_ || post_done_) {
+    frame_ = screen::ScreenFrame{};
+    inputs_ = screen::FrameInputs{};
+  }
   frame_.frame_serial = uint32_t(frame_serial);
   adopted_ = Adopted{};
-  inputs_ = screen::FrameInputs{};
   inputs_.serial = uint32_t(frame_serial);
   published_ = false;
   sealed_ = false;

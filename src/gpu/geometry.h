@@ -172,20 +172,21 @@ class GeometryCache {
   enum class Mode : uint8_t { kWatched, kHashed };
 
   struct View {
+    // Group fields used by watched device hits to reduce cache line loads.
     uint64_t interpretation = 0;  // plan hash, or index width|endian
     BufferHeap::Allocation device;
     uint64_t device_version = 0;  // watched: region version of the device copy (0 = none)
-    uint64_t device_hash = 0;     // hashed: XXH3 of the raw bytes of the device copy
+    uint32_t max_index = 0;       // index views: largest index of the copy
+    bool has_ffff = false;        // 16-bit index views: a 0xFFFF in the copy
+    bool index = false;           // lives in the index heap
+    bool promotion_queued = false;
     bool device_hash_valid = false;
+    uint32_t host_bytes = 0;      // bytes of the converted copy
+    uint64_t device_hash = 0;     // hashed: XXH3 of the raw bytes of the device copy
     UploadSpan ring;              // copy in this frame's ring
     uint64_t ring_frame = 0;
     uint64_t ring_version = 0;
     uint64_t ring_hash = 0;
-    bool promotion_queued = false;
-    bool index = false;           // lives in the index heap
-    uint32_t host_bytes = 0;      // bytes of the converted copy
-    uint32_t max_index = 0;       // index views: largest index of the copy
-    bool has_ffff = false;        // 16-bit index views: a 0xFFFF in the copy
 
     // Only a current ring hit can bypass the guest read in hashed mode.
     bool HashedRingHit(uint64_t frame, plume::RenderBufferReference* ref) const {
@@ -207,25 +208,26 @@ class GeometryCache {
     }
   };
   struct Region {
-    bool live = false;
-    uint64_t serial = 0;          // which region this is, ever (RangeStamp): a region made again has another
-    Mode mode = Mode::kWatched;
-    bool watchable = true;
-    bool armed = false;
+    // Group fields used by watched device hits to reduce cache line loads.
+    std::vector<View> views;
     uint64_t version = 1;
     uint64_t last_frame = 0;      // frame of the last use
+    Mode mode = Mode::kWatched;
     bool changed_in_frame = false;
     uint32_t changed_streak = 0;
+    bool live = false;
+    bool watchable = true;
+    bool armed = false;
+    bool was_hashed = false;      // has been hashed before: the next return backs off
+    bool last_hash_valid = false;
+    bool copied_once = false;     // a copy was made: the next one is a change
+    uint64_t serial = 0;          // which region this is, ever (RangeStamp): a region made again has another
     uint32_t stable_streak = 0;
     uint32_t stable_required = kStableStreak;
-    bool was_hashed = false;      // has been hashed before: the next return backs off
     uint64_t last_hash = 0;       // hashed: the raw bytes at the last frame of use
-    bool last_hash_valid = false;
     uint64_t hash_frame = 0;      // frame `frame_hash` was computed in
     uint64_t frame_hash = 0;
-    bool copied_once = false;     // a copy was made: the next one is a change
     uint64_t copied_version = 0;  // watched: the version of the last copy
-    std::vector<View> views;
 
     bool BeginUse(uint64_t frame) {
       if (last_frame == frame) return false;
