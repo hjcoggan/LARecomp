@@ -1224,11 +1224,10 @@ bool Renderer::HandleHudMapRecord(const RecordHeader& header, const uint8_t* pay
     const bool clear = header.type == RecordType::kClear &&
                        RadarClear(*reinterpret_cast<const ClearRecord*>(payload));
     if (draw || clear) {
-      const size_t offset = hud_map_records_.size();
-      hud_map_records_.resize(offset + header.size);
-      uint8_t* dest = hud_map_records_.data() + offset;
-      std::memcpy(dest, &header, sizeof(header));
-      std::memcpy(dest + sizeof(header), payload, header.size - sizeof(header));
+      // RenderThread delivers the header and payload contiguously. Append the
+      // whole record without first zero-filling the bytes we overwrite.
+      const auto* bytes = reinterpret_cast<const uint8_t*>(&header);
+      hud_map_records_.insert(hud_map_records_.end(), bytes, bytes + header.size);
       hud_map_has_draw_ |= draw;
       return true;
     }
