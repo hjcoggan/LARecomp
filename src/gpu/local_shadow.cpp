@@ -1404,12 +1404,6 @@ bool LocalShadow::RecordPass(Plan& plan, plume::RenderCommandList* list, uint32_
   bool index_bound = false;
   std::vector<UploadSpan> bank_spans;
   std::vector<UploadSpan> skirt_spans;
-  // What a view draws: each kept caster, and for a vehicle's part its skirt copy right after it (pass 1, local_shadow_rules.h "the ground skirt").
-  struct DrawItem {
-    uint32_t index;
-    uint32_t pass;
-  };
-  std::vector<DrawItem> items;
   float rows[16];
   bool upload_failed = false;
   uint32_t banks_written = 0;
@@ -1434,28 +1428,18 @@ bool LocalShadow::RecordPass(Plan& plan, plume::RenderCommandList* list, uint32_
     // The replaced vertex constants of a bank version (and of its skirt copy): made when the view first draws a caster that has it.
     bank_spans.assign(banks_.size() / kBankFloats, UploadSpan{});
     skirt_spans.assign(view.skirt_ok ? banks_.size() / kBankFloats : 0, UploadSpan{});
-    items.clear();
-    items.reserve(view.keep.size() + view.keep.size() / 4);
-    for (uint32_t index : view.keep) {
-      items.push_back({index, 0});
-      if (view.skirt_ok && casters_[index].vehicle) {
-        items.push_back({index, 1});
-      }
-    }
-    for (const DrawItem& item : items) {
-      const Caster& c = casters_[item.index];
-      UploadSpan& vs_span = item.pass == 0 ? bank_spans[c.bank] : skirt_spans[c.bank];
+    const auto draw_caster = [&](const Caster& c, bool skirt_pass) {
+      UploadSpan& vs_span = !skirt_pass ? bank_spans[c.bank] : skirt_spans[c.bank];
       if (!vs_span) {
         vs_span = upload_->Allocate(slot, guest::kConstantBankBytes, kConstantAlignment);
         if (!vs_span) {
-          upload_failed = true;
-          break;
+          return false;
         }
         const float* bank = banks_.data() + size_t(c.bank) * kBankFloats;
         // The skirt's copy of a bank: moved along the way the light travels to this car, not along the view's axis (a bank's draws share their place).
         tp::Mat4 skirt;
         const tp::Mat4* replay = &view.replay;
-        if (item.pass != 0) {
+        if (skirt_pass) {
           double dir[3], shift[3];
           rules::SkirtDirection(view.spec.eye, c.origin, view.spec.dir, dir);
           rules::SkirtShift(dir, shift);
@@ -1474,13 +1458,12 @@ bool LocalShadow::RecordPass(Plan& plan, plume::RenderCommandList* list, uint32_
       }
       const UploadSpan& shared = shared_span(c.shared);
       if (!shared) {
-        upload_failed = true;
-        break;
+        return false;
       }
       bool pending = false;
       plume::RenderPipeline* pipeline = Pipeline(c.pipe, &pending);
       if (!pipeline) {
-        continue;  // checked when the views were planned; made nowhere else
+        return true;  // checked when the views were planned; made nowhere else
       }
       if (bound_pipeline != pipeline) {
         list->setPipeline(pipeline);
@@ -1527,6 +1510,15 @@ bool LocalShadow::RecordPass(Plan& plan, plume::RenderCommandList* list, uint32_
         list->drawIndexedInstanced(g.count, 1, g.first, g.base_vertex, 0);
       } else {
         list->drawInstanced(g.count, 1, g.first, 0);
+      }
+      return true;
+    };
+    // Replay each vehicle part's skirt immediately after its main draw.
+    for (uint32_t index : view.keep) {
+      const Caster& c = casters_[index];
+      if (!draw_caster(c, false) || (view.skirt_ok && c.vehicle && !draw_caster(c, true))) {
+        upload_failed = true;
+        break;
       }
     }
     if (upload_failed) {

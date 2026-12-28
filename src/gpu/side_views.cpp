@@ -43,6 +43,10 @@ std::string Lower(std::string text) {
 }  // namespace
 
 SideView Classify(const EdramKey& key, uint32_t size_bits) {
+  // Only layer zero can own a side view. Skip the rule scan for UI and foreign layers.
+  if (key.reserved != 0) {
+    return SideView::kNone;
+  }
   for (const SideView view : {SideView::kReflection, SideView::kShadow, SideView::kEnv, SideView::kUiMap, SideView::kFoliageImpostor}) {
     const SideViewRule& rule = Rule(view);
     if (rule.matches && rule.matches(key, size_bits)) {
@@ -66,13 +70,14 @@ bool IsForeignUse(const EdramKey& key, uint32_t size_bits) {
   };
   static const bool memo = render_cpu::Has(larecomp::settings::render_cpu_mask.Get(), render_cpu::kForeignUseMemo);
   static thread_local render_cpu::LastAnswer<Asked, bool> last;
-  const Asked asked{key, size_bits};
+  // The lookup and the rules both use the layer-zero identity.
+  EdramKey identity = key;
+  identity.reserved = 0;
+  const Asked asked{identity, size_bits};
   bool answer = false;
   if (memo && last.Find(asked, &answer)) {
     return answer;
   }
-  EdramKey identity = key;
-  identity.reserved = 0;  // the rules match the layer 0 identity only
   // An unowned identity cannot be a foreign use. Skip the second rule scan in that case.
   const SideView owner = Classify(identity, 0);
   answer = owner != SideView::kNone && ForeignUse(owner, Classify(identity, size_bits), size_bits);

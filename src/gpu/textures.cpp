@@ -1247,6 +1247,11 @@ void TextureCache::Prefetch(const uint32_t dwords[6], uint64_t sequence) {
   if (!mods_.empty() || larecomp::settings::mcla_gpu_texture_dump.Get()) {
     return;
   }
+  // Lookahead can reuse a live entry without displacing a recent draw on a miss.
+  const Entry* recent = RecentEntry(key);
+  if (recent && recent->key == key) {
+    return;
+  }
   if (entries_.find(key) != entries_.end() || failed_.find(key) != failed_.end()) {
     return;
   }

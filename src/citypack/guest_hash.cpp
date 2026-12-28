@@ -9,6 +9,10 @@
 #ifndef XXH_FORCE_MEMORY_ACCESS
 #define XXH_FORCE_MEMORY_ACCESS 0
 #endif
+// Match src/gpu/xxhash_inline.h: use all eight NEON accumulator lanes on Linux AArch64.
+#if defined(__aarch64__) && defined(__linux__) && !defined(XXH3_NEON_LANES)
+#define XXH3_NEON_LANES 8
+#endif
 #include <xxhash.h>
 
 namespace larecomp::citypack {
