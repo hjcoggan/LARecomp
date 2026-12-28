@@ -694,17 +694,17 @@ class Scene {
   }
   // Compare CPU shadows, never write-combined upload memory. Evicting a
   // shadow leaves its immutable GPU span valid for already recorded draws.
-  template <class Block>
+  template <class Block, size_t Capacity, size_t BucketCount>
   struct RecentUploads {
     struct Entry {
       Block bytes;
       UploadSpan span;
       uint64_t hash;
     };
-    std::array<Entry, 64> entries;
+    std::array<Entry, Capacity> entries;
     // Two one-based FIFO slot IDs per bucket. A stale ID after wrap is
     // harmless: both the full hash and the bytes must still match.
-    std::array<std::array<uint8_t, 2>, 512> buckets{};
+    std::array<std::array<uint8_t, 2>, BucketCount> buckets{};
     size_t count = 0, next = 0, last = 0;
     void Reset() {
       count = next = last = 0;
@@ -746,8 +746,10 @@ class Scene {
     }
     const Block& Last() const { return entries[last].bytes; }
   };
-  RecentUploads<decltype(ConstantBanks::Banks::vs)> recent_vs_, recent_ps_;
-  RecentUploads<SharedConstants> recent_shared_;
+  // Keep 4 KiB banks small enough for Cortex-A715 L2 (128 KiB total), while
+  // compact 608 B shared blocks keep 64 entries (~39 KiB) for high reuse.
+  RecentUploads<decltype(ConstantBanks::Banks::vs), 16, 128> recent_vs_, recent_ps_;
+  RecentUploads<SharedConstants, 64, 512> recent_shared_;
   VariantConstantsUpload<SharedConstants, UploadSpan> variant_uploads_;
   ui_sharp::Census ui_sharp_census_;
   uint64_t draws_since_flush_ = 0;
