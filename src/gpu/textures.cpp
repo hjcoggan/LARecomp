@@ -912,12 +912,17 @@ TextureCache::Binding TextureCache::Bind2D(const TextureFetch& fetch, Scale read
       }
     }
   }
+  Entry* e = FindEntry(key);
+  // Guest ranges depend only on the key. Compute them once on a miss and pass them to Create.
+  uint32_t new_ranges[2][2];
+  if (!e) {
+    TextureGuestRanges(key, new_ranges);
+  }
+  const auto& ranges = e ? e->ranges : new_ranges;
   // Another active product over the memory the fetch reads (its base or its
   // mips), which the resolve memory does not hold: its encode failed (logged
   // there). Reported; memory is decoded, which does not hold the image.
   {
-    uint32_t ranges[2][2];
-    TextureGuestRanges(key, ranges);
     const ResolveCache::Product* other = nullptr;
     for (const auto& r : ranges) {
       if (!other && r[1]) {
@@ -940,10 +945,9 @@ TextureCache::Binding TextureCache::Bind2D(const TextureFetch& fetch, Scale read
     watch::Log(std::format("  bind {}: no product, not in the resolve memory: guest memory",
                            key.Describe()));
   }
-  Entry* e = FindEntry(key);
   if (!e) {
     std::string why;
-    e = Create(key, fetch, &why);
+    e = Create(key, fetch, &why, ranges);
     if (!e) {
       return Fail(key, "host texture not made", why);
     }
@@ -1428,7 +1432,11 @@ bool TextureCache::Upload(Entry& e, plume::RenderCommandList* list, std::string*
       const texture_decode::Request& r = plan.request;
       const uint64_t pitch = plan.pitch;
       const uint64_t size = plan.size;
-      scratch_.resize(size_t(size));
+      // Decode overwrites every active row. Keep the largest size so smaller mips
+      // do not force a zero-fill when the next base level arrives.
+      if (scratch_.size() < size) {
+        scratch_.resize(size_t(size));
+      }
       bool decode_ok;
       if (larecomp::settings::mcla_gpu_texture_decode_verify.Get()) {
         bool mismatch = false;

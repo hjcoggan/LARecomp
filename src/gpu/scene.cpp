@@ -833,9 +833,12 @@ void Scene::ListState::BindConstants(plume::RenderCommandList* list, const Prepa
 
 void Scene::ListState::BindVertexBuffers(plume::RenderCommandList* list, const DrawGeometry& g,
                                          const plume::RenderInputSlot* slots) {
+  const auto* previous_slots = vertex_slots;
+  vertex_slots = slots;
   const auto unchanged = [&](uint32_t i) {
     return SameBuffer(vertex_views[i].buffer, g.vertex_views[i].buffer) &&
-           vertex_views[i].size == g.vertex_views[i].size && SameInputSlot(vertex_slots[i], slots[i]);
+           vertex_views[i].size == g.vertex_views[i].size &&
+           (previous_slots == slots || SameInputSlot(previous_slots[i], slots[i]));
   };
   const uint32_t previous = vertex_slot_count;
   vertex_slot_count = g.slot_count;
@@ -856,7 +859,6 @@ void Scene::ListState::BindVertexBuffers(plume::RenderCommandList* list, const D
   list->setVertexBuffers(first, g.vertex_views.data() + first, end - first, slots + first);
   for (uint32_t i = first; i < end; ++i) {
     vertex_views[i] = g.vertex_views[i];
-    vertex_slots[i] = slots[i];
   }
 }
 
@@ -1566,12 +1568,17 @@ void Scene::PrefetchTextures(uint64_t sequence, const uint8_t* payload) {
   }
 }
 
+SideView Scene::ColorView(const XenosState& state, uint32_t size_bits) const {
+  const EdramKey key = ColorEdramKey(state, 0);
+  return color_view_.GetOrCompute({key, size_bits}, [&] { return side_views::Classify(key, size_bits); });
+}
+
 // The EDRAM classification also identifies the guest's side-view draws.
-static cpu_timing::Section SideViewTiming(const XenosState& state, uint32_t size_bits) {
+cpu_timing::Section Scene::SideViewTiming(const XenosState& state, uint32_t size_bits) const {
   using cpu_timing::Section;
   SideView side = SideView::kNone;
   if (state.mode.edram_mode != xe::EDRAMMode::kDepthOnly && state.color[0].bound) {
-    side = side_views::Classify(ColorEdramKey(state, 0), size_bits);
+    side = ColorView(state, size_bits);
   }
   if (side == SideView::kNone && state.depth_bound) {
     side = side_views::Classify(DepthEdramKey(state), size_bits);
@@ -2225,7 +2232,7 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
       larecomp::settings::mcla_gpu_glow_neutral.Get() && d.key.color_count != 0 &&
       !d.gbuffer_attached && !mirror_redirect && !chain::IsPacked(pipeline_key.ps_variant) &&
       std::has_single_bit(d.ps->texture_fetch_mask) &&
-      side_views::Classify(ColorEdramKey(s, 0), r.target_size_bits) == SideView::kReflection) {
+      ColorView(s, r.target_size_bits) == SideView::kReflection) {
     const uint32_t word = chain::Word(chain::FeatureBit(glow_feature), chain::SpecOf(pipeline_key.ps_variant));
     if (d.ps->HasWord(word)) {
       uint32_t dwords[6];
@@ -2474,7 +2481,7 @@ Scene::Skip Scene::Prepare(const DrawView& view, const ConstantBanks::Banks& ban
   uint32_t surface_fetch_mask = 0;
   if (ps_fetch_mask && d.key.color_count != 0) {
     const bool ui = (!mirror_redirect && UiSharpContext(view, s) != ui_sharp::Context::kNone) ||
-                    side_views::Classify(ColorEdramKey(s, 0), r.target_size_bits) == SideView::kUiMap;
+                    ColorView(s, r.target_size_bits) == SideView::kUiMap;
     const bool post = aniso::IsPostPixelShader(r.ps_identity) || r.ps_identity == temporal::kToneMapPs;
     surface_fetch_mask = aniso::SurfaceFetchMask(ps_fetch_mask, edram_->scene_phase() || mirror_redirect, ui, post);
   }
@@ -3708,7 +3715,7 @@ ui_sharp::Context Scene::UiSharpContext(const DrawView& view, const XenosState& 
     return ui_sharp::Context::kNoScene;
   }
   // One of the menus' render-to-texture views (side_view_ui_map.cpp): drawn before the marker, shown as a bitmap after it.
-  if (side_views::Classify(ColorEdramKey(state, 0), r.target_size_bits) == SideView::kUiMap) {
+  if (ColorView(state, r.target_size_bits) == SideView::kUiMap) {
     return ui_sharp::Context::kMovie;
   }
   return ui_sharp::Context::kNone;

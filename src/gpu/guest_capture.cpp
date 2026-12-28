@@ -257,9 +257,16 @@ void GuestCapture::Disable() {
 // guest reads
 // ---------------------------------------------------------------------------
 
-bool GuestCapture::CopyGuest(const uint8_t* base, uint32_t address, void* out, uint32_t bytes) {
+bool GuestCapture::CheckGuestRange(uint32_t address, uint32_t bytes) {
   if (address < 0x1000u || bytes == 0 || !Readable(address, bytes)) {
     ++frame_.unreadable;
+    return false;
+  }
+  return true;
+}
+
+bool GuestCapture::CopyGuest(const uint8_t* base, uint32_t address, void* out, uint32_t bytes) {
+  if (!CheckGuestRange(address, bytes)) {
     return false;
   }
   std::memcpy(out, GuestBytes(base, address), bytes);
@@ -683,11 +690,11 @@ void GuestCapture::GatherDraw(const GuestCallToken& token, const uint8_t* base, 
 
   c.decl_object = DeviceU32(base, device, guest::kDevVertexDeclaration);
   if (c.decl_object != 0) {
-    uint8_t count_bytes[4];
-    if (!CopyGuest(base, c.decl_object + nfx::kDeclOffsetElementCount, count_bytes, 4)) {
+    const uint32_t count_address = c.decl_object + nfx::kDeclOffsetElementCount;
+    if (!CheckGuestRange(count_address, 4)) {
       c.flags |= kDrawDeclUnreadable;
     } else {
-      const uint32_t count = LoadBe32(count_bytes);
+      const uint32_t count = LoadBe32(GuestBytes(base, count_address));
       if (count > guest::kMaxDeclElements) {
         c.flags |= kDrawDeclTooLong;
       } else if (count != 0 &&
@@ -703,8 +710,8 @@ void GuestCapture::GatherDraw(const GuestCallToken& token, const uint8_t* base, 
 
   if (c.kind == DrawKind::kIndexed) {
     c.index_object = DeviceU32(base, device, guest::kDevIndexBuffer);
-    uint8_t object[guest::kIndexBufferBytes];
-    if (c.index_object != 0 && CopyGuest(base, c.index_object, object, sizeof(object))) {
+    if (c.index_object != 0 && CheckGuestRange(c.index_object, guest::kIndexBufferBytes)) {
+      const uint8_t* object = GuestBytes(base, c.index_object);
       c.index_dword0 = LoadBe32(object);
       c.index_address = LoadBe32(object + guest::kIndexBufferAddressOffset);
     } else {

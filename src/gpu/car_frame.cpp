@@ -5,6 +5,9 @@
 #include "cpu_timing.h"
 
 #include <algorithm>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -712,7 +715,6 @@ void CarFrame::OnConfirmed(uint32_t id, bool switched) {
       frame_.draws.push_back(std::move(held));
       AddToBounds(frame_.draws.back());
     } else if (!held.palette.empty() && palette_pool_.size() < kPalettePool) {
-      held.palette.clear();
       palette_pool_.push_back(std::move(held.palette));
     }
   }
@@ -741,7 +743,7 @@ void CarFrame::SyncPlayer() {
 void CarFrame::ReleaseDraws(std::vector<car_frame::Draw>& draws) {
   for (car_frame::Draw& d : draws) {
     if (d.palette.capacity() != 0 && palette_pool_.size() < kPalettePool) {
-      d.palette.clear();
+      // Keep the size so FillPalette can overwrite every lane without zeroing it first.
       palette_pool_.push_back(std::move(d.palette));
     }
   }
@@ -912,12 +914,23 @@ void CarFrame::FillPalette(const ConstantBanks::Banks& banks, std::vector<float>
   constexpr uint32_t kRegisters = car_dump::kRegisterCount - car_dump::kPaletteRegister;
   out->resize(size_t(kRegisters) * 4);
   const uint8_t* bank = banks.vs.data();
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+  // Decode each big-endian register once and populate both copies while it is in a register.
+  palette_cache_.resize(out->size());
+  for (size_t reg = 0; reg < kRegisters; ++reg) {
+    const auto bytes = vld1q_u8(bank + (car_dump::kPaletteRegister + reg) * 16);
+    const auto values = vreinterpretq_f32_u8(vrev32q_u8(bytes));
+    vst1q_f32(out->data() + reg * 4, values);
+    vst1q_f32(palette_cache_.data() + reg * 4, values);
+  }
+#else
   for (uint32_t reg = 0; reg < kRegisters; ++reg) {
     for (uint32_t c = 0; c < 4; ++c) {
       (*out)[size_t(reg) * 4 + c] = car_dump::BankFloat(bank, car_dump::kPaletteRegister + reg, c);
     }
   }
   palette_cache_ = *out;
+#endif
   palette_cache_banks_ = &banks;
   palette_cache_version_ = banks.vs_version;
 }

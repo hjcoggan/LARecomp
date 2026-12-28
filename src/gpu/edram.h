@@ -867,9 +867,43 @@ class EdramTargets {
     return lookup_cache_[(std::bit_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ull) >> 58];
   }
   std::unordered_map<EdramKey, std::unique_ptr<Target>, KeyHash> targets_;
-  std::unordered_map<FramebufferKey, std::unique_ptr<plume::RenderFramebuffer>,
-                     FramebufferKeyHash>
-      framebuffers_;
+  // Scene memoizes consecutive draws. Keep recent map hits across target switches
+  // too. The index is only a hint; equality checks every attachment and generation.
+  class FramebufferCache {
+    using Map = std::unordered_map<FramebufferKey, std::unique_ptr<plume::RenderFramebuffer>,
+                                   FramebufferKeyHash>;
+    Map entries_;
+    std::array<std::optional<Map::iterator>, 64> recent_{};
+
+   public:
+    using key_type = FramebufferKey;
+    auto find(const FramebufferKey& key) {
+      const auto color = reinterpret_cast<uintptr_t>(key.targets[0]);
+      const auto depth = reinterpret_cast<uintptr_t>(key.targets[4]);
+      const auto extra = reinterpret_cast<uintptr_t>(key.extras[0]);
+      auto& hit = recent_[((color ^ (depth >> 4) ^ (extra >> 8)) * 0x9E3779B97F4A7C15ull) >> 58];
+      if (hit && (*hit)->first == key) return *hit;
+      auto it = entries_.find(key);
+      if (it != entries_.end()) hit = it;
+      return it;
+    }
+    auto emplace(const FramebufferKey& key, std::unique_ptr<plume::RenderFramebuffer>&& value) {
+      recent_.fill(std::nullopt);  // insertion may rehash
+      return entries_.emplace(key, std::move(value));
+    }
+    auto erase(Map::iterator it) {
+      recent_.fill(std::nullopt);
+      return entries_.erase(it);
+    }
+    void clear() {
+      recent_.fill(std::nullopt);
+      entries_.clear();
+    }
+    auto begin() { return entries_.begin(); }
+    auto end() { return entries_.end(); }
+    size_t size() const { return entries_.size(); }
+  };
+  FramebufferCache framebuffers_;
   std::vector<EdramKey> failed_;  // identities reported as impossible
   uint32_t grow_failures_logged_ = 0;
   uint32_t scale_move_failures_logged_ = 0;  // SetScales

@@ -1092,13 +1092,22 @@ bool ResolveMemory::TouchPages(const TextureLevelStorage& storage, uint32_t bpb_
     // A 32x32 tile sits in one page (8 and 16 bpp share a page with 3 and 1
     // other tiles), or in two whole pages at 64 bpp.
     const uint32_t tile_bytes = 1024u << bpb_log2;
+    // At 32 or 64 bpp, a tile origin has no micro bits and its macro
+    // offset is a multiple of 512 before the final shift by three. Adjacent
+    // tile origins therefore advance by tile_bytes, even across a page.
+    const bool page_tiles = tile_bytes >= kPageBytes;
     for (int32_t ty = sy0 >> 5; ty <= (sy1 - 1) >> 5; ++ty) {
+      uint32_t tile_offset = page_tiles
+          ? uint32_t(xe::GetTiledOffset2D((sx0 >> 5) * 32, ty * 32, pitch, bpb_log2))
+          : 0;
       for (int32_t tx = sx0 >> 5; tx <= (sx1 - 1) >> 5; ++tx) {
         const bool whole = tx * 32 >= sx0 && tx * 32 + 32 <= sx1 && ty * 32 >= sy0 &&
                            ty * 32 + 32 <= sy1;
-        const uint64_t origin =
-            uint64_t(storage.address) +
-            uint32_t(xe::GetTiledOffset2D(tx * 32, ty * 32, pitch, bpb_log2));
+        if (!page_tiles) {
+          tile_offset = uint32_t(xe::GetTiledOffset2D(tx * 32, ty * 32, pitch, bpb_log2));
+        }
+        const uint64_t origin = uint64_t(storage.address) + tile_offset;
+        tile_offset += tile_bytes;
         if (tile_bytes > kPageBytes) {
           inside &= touch(origin, whole ? kPageBytes : 0u);
           inside &= touch(origin + kPageBytes, whole ? kPageBytes : 0u);
@@ -1402,7 +1411,10 @@ bool ResolveMemory::Encode(plume::RenderCommandList* list, const Copy& copy, Fus
     page_writer_[page] = uint8_t(key.format);
     page_writer_key_[page] = writer;
     page_writer_frame_[page] = uint32_t(frame_);
-    pages_.push_back(page);
+    // ArmPages would skip resident armed pages. Avoid a second pass over them.
+    if (!(flags & kArmed)) {
+      pages_.push_back(page);
+    }
   }
   mark_timed.Stop();
   ArmPages(pages_);

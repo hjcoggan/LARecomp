@@ -48,19 +48,24 @@ bool ResolveCache::AllocateProductImages(Product& product, const plume::RenderTe
   return true;
 }
 
+// Keep the attachment arrays and descriptor off the cache-hit stack.
+[[gnu::noinline]] static plume::RenderFramebuffer* CreateLevelFramebuffer(
+    Device* device, EdramTargets* edram, ResolveCache::Product& p, uint32_t level) {
+  const plume::RenderTexture* textures[1] = {p.texture.get()};
+  const plume::RenderTextureView* views[1] = {p.level_views[level].get()};
+  plume::RenderFramebufferDesc desc(textures, 1);
+  desc.colorAttachmentViews = views;
+  p.level_framebuffers[level] = device->CreateFramebuffer(desc, "resolve product level");
+  if (!p.level_framebuffers[level]) edram->RecordOutputFailure(output_fallback::Kind::kResolve);
+  return p.level_framebuffers[level].get();
+}
+
 plume::RenderFramebuffer* ResolveCache::LevelFramebuffer(Product& p, uint32_t level) {
   if (level >= p.level_framebuffers.size()) {
     return nullptr;
   }
-  if (!p.level_framebuffers[level]) {
-    const plume::RenderTexture* textures[1] = {p.texture.get()};
-    const plume::RenderTextureView* views[1] = {p.level_views[level].get()};
-    plume::RenderFramebufferDesc desc(textures, 1);
-    desc.colorAttachmentViews = views;
-    p.level_framebuffers[level] = device_->CreateFramebuffer(desc, "resolve product level");
-    if (!p.level_framebuffers[level]) edram_->RecordOutputFailure(output_fallback::Kind::kResolve);
-  }
-  return p.level_framebuffers[level].get();
+  if (auto* cached = p.level_framebuffers[level].get()) return cached;
+  return CreateLevelFramebuffer(device_, edram_, p, level);
 }
 
 }  // namespace mcla::gpu

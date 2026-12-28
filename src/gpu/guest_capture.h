@@ -255,6 +255,7 @@ class GuestCapture {
                  const DrawRecordLayout& layout, uint8_t* payload);
   // Under the producer lock `writer` holds (it writes the record through it).
   void FlushPendingInline(CommandStream::Writer& writer, const uint8_t* base, bool terminated);
+  bool CheckGuestRange(uint32_t address, uint32_t bytes);
   bool CopyGuest(const uint8_t* base, uint32_t address, void* out, uint32_t bytes);
   // IsGuestRangeReadable with two memories of the pages found readable: the
   // runs of the current GatherDraw (verified_) and the pages of the current

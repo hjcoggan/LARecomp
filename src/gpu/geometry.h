@@ -186,6 +186,18 @@ class GeometryCache {
     uint32_t host_bytes = 0;      // bytes of the converted copy
     uint32_t max_index = 0;       // index views: largest index of the copy
     bool has_ffff = false;        // 16-bit index views: a 0xFFFF in the copy
+
+    bool WatchedHit(uint64_t version, uint64_t frame, plume::RenderBufferReference* ref) const {
+      if (device && device_version == version) {
+        *ref = device.reference();
+        return true;
+      }
+      if (ring_frame == frame && ring_version == version) {
+        *ref = ring.reference();
+        return true;
+      }
+      return false;
+    }
   };
   struct Region {
     bool live = false;
@@ -207,6 +219,15 @@ class GeometryCache {
     bool copied_once = false;     // a copy was made: the next one is a change
     uint64_t copied_version = 0;  // watched: the version of the last copy
     std::vector<View> views;
+
+    bool BeginUse(uint64_t frame) {
+      if (last_frame == frame) return false;
+      last_frame = frame;
+      // A later draw can still see a write. Close the previous frame here.
+      if (!changed_in_frame) changed_streak = 0;
+      changed_in_frame = false;
+      return true;
+    }
   };
   // One generated-index buffer per conversion: the prefix property.
   struct Generated {
@@ -250,6 +271,8 @@ class GeometryCache {
                    Result* failure);
   Region* FindOrCreateRegion(uint32_t start, uint32_t length, uint32_t* id, Result* failure);
   // A region's view as a buffer reference valid for this frame's draws.
+  bool UseViewSlow(uint32_t start, uint32_t length, const Interpretation& how,
+                   plume::RenderBufferReference* ref, View** out_view, Result* failure);
   bool UseView(uint32_t start, uint32_t length, const Interpretation& how,
                plume::RenderBufferReference* ref, View** out_view, Result* failure);
   void Convert(const Interpretation& how, const uint8_t* src, uint32_t length, uint8_t* dst,

@@ -61,11 +61,13 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <plume_render_interface.h>
 
 #include "constants.h"
+#include "cpu_timing.h"
 #include "draw_census.h"
 #include "draw_target_memo.h"
 #include "edram.h"
@@ -535,6 +537,11 @@ class Scene {
   uint32_t UiSharpDraw(const DrawView& view, const XenosState& state, PreparedDraw& d, Scale scale);
   // Where the draw stands as far as the UI sharpening goes (ui_sharp.h Context): after the marker, into one of the menus' render-to-texture views
   // (the UI map views side view), an inline draw of a frame with no scene, or not a UI draw at all.
+  // Classify depends only on the full EDRAM identity and declared size. Share the
+  // colour answer across preparation, UI detection and both timing scopes.
+  mutable render_cpu::LastAnswer<std::pair<EdramKey, uint32_t>, SideView> color_view_;
+  SideView ColorView(const XenosState& state, uint32_t size_bits) const;
+  cpu_timing::Section SideViewTiming(const XenosState& state, uint32_t size_bits) const;
   ui_sharp::Context UiSharpContext(const DrawView& view, const XenosState& state) const;
   void CountSkip(Skip skip, const DrawRecord& r, const std::string& detail);
   // The ambient occlusion and the sun shafts: a prepared draw, before it is recorded (only main view
@@ -714,7 +721,8 @@ class Scene {
     plume::RenderRect scissor;
     plume::RenderIndexBufferView index_view;
     std::array<plume::RenderVertexBufferView, DrawGeometry::kMaxSlots> vertex_views{};
-    std::array<plume::RenderInputSlot, DrawGeometry::kMaxSlots> vertex_slots{};
+    // InputLayouts owns immutable slots for the session. Only the bound prefix is valid.
+    const plume::RenderInputSlot* vertex_slots = nullptr;
   };
   ListState bound_;
 

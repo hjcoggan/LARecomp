@@ -579,6 +579,30 @@ void GeometryCache::Convert(const Interpretation& how, const uint8_t* src, uint3
 bool GeometryCache::UseView(uint32_t start, uint32_t length, const Interpretation& how,
                             plume::RenderBufferReference* ref, View** out_view,
                             Result* failure) {
+  // The usual single-interpretation watched hit needs neither the miss path's
+  // stack frame nor a view search. Keep profiling and all transitions together
+  // on the full path. DrainInvalidations has already advanced written versions.
+  if (!profile_) {
+    const uint64_t key = (uint64_t(start) << 32) | length;
+    const RecentRegion& recent = Recent(key);
+    if (recent.key == key && recent.id != RegionIndex::kNone) {
+      Region& r = regions_[recent.id];
+      if (r.mode == Mode::kWatched && !r.views.empty()) {
+        View& v = r.views.front();
+        if (v.interpretation == how.Key() && v.WatchedHit(r.version, frame_, ref)) {
+          r.BeginUse(frame_);
+          *out_view = &v;
+          return true;
+        }
+      }
+    }
+  }
+  return UseViewSlow(start, length, how, ref, out_view, failure);
+}
+
+bool GeometryCache::UseViewSlow(uint32_t start, uint32_t length, const Interpretation& how,
+                                plume::RenderBufferReference* ref, View** out_view,
+                                Result* failure) {
   const uint64_t view_start = profile_ ? cycles::Now() : 0;
   uint32_t id = 0;
   Region* region = FindOrCreateRegion(start, length, &id, failure);
@@ -612,23 +636,10 @@ bool GeometryCache::UseView(uint32_t start, uint32_t length, const Interpretatio
   }
   View& v = r.views[view_index];
   *out_view = &v;
-  const bool first_use_in_frame = r.last_frame != frame_;
-  if (first_use_in_frame) {
-    r.last_frame = frame_;
-    // A later draw can still see a write. Close the previous frame here.
-    if (!r.changed_in_frame) r.changed_streak = 0;
-    r.changed_in_frame = false;
-  }
+  const bool first_use_in_frame = r.BeginUse(frame_);
 
   if (r.mode == Mode::kWatched) {
-    if (v.device && v.device_version == r.version) {
-      *ref = v.device.reference();
-      return true;
-    }
-    if (v.ring_frame == frame_ && v.ring_version == r.version) {
-      *ref = v.ring.reference();
-      return true;
-    }
+    if (v.WatchedHit(r.version, frame_, ref)) return true;
     // A copy is needed. It is a change when an earlier copy holds another version.
     const bool changed = r.copied_once && r.copied_version != r.version;
     // Multiple invalidations between draws still need fresh copies, but

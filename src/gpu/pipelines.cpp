@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -379,6 +380,7 @@ void Pipelines::Initialize(Device& device, const GuestLayout& layout, ShaderStor
   pipeline_lookup_memo_.Clear();
   last_pipeline_ = nullptr;
   previous_pipeline_ = nullptr;
+  pipeline_buckets_.fill({});
   device_ = &device;
   layout_ = &layout;
   shaders_ = &shaders;
@@ -589,6 +591,7 @@ void Pipelines::Shutdown() {
   pipeline_lookup_memo_.Clear();
   last_pipeline_ = nullptr;
   previous_pipeline_ = nullptr;
+  pipeline_buckets_.fill({});
   pipelines_.clear();
   level_dependent_.clear();
   level_dependent_index_.clear();
@@ -2071,17 +2074,15 @@ KeyResult Pipelines::BuildKeyUncached(const XenosState& state, const PipelineInp
   const uint32_t ps_outputs = ps ? ps->ps_outputs : 0;
   uint32_t color_count = 0;
   if (!depth_only) {
-    for (uint32_t i = 0; i < kColorTargetCount; ++i) {
-      if (state.color[i].bound) {
-        color_count = i + 1;
-      }
+    static_assert(kColorTargetCount == 4);
+    const uint32_t bound = uint32_t(state.color[0].bound) | (uint32_t(state.color[1].bound) << 1) |
+                           (uint32_t(state.color[2].bound) << 2) | (uint32_t(state.color[3].bound) << 3);
+    // A contiguous prefix of bound targets has only trailing ones.
+    if ((bound & (bound + 1)) != 0) {
+      Report(kReportColorGap, "colour targets with a gap below a bound one");
+      return KeyResult::kColorGap;
     }
-    for (uint32_t i = 0; i < color_count; ++i) {
-      if (!state.color[i].bound) {
-        Report(kReportColorGap, "colour targets with a gap below a bound one");
-        return KeyResult::kColorGap;
-      }
-    }
+    color_count = std::bit_width(bound);
   }
   key.color_count = color_count;
   bool constant_blend = false;
@@ -2333,6 +2334,7 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
       }
     }
   }
+  PipelineBucket* bucket = nullptr;
   if (draw_memo_enabled_) {
     ++draw_memo_profile_.get.tries;
     const auto* found = pipeline_lookup_memo_.Find(key);
@@ -2349,6 +2351,21 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
     // Alternating draws can reuse both owning entries without hashing or copying keys.
     std::swap(last_pipeline_, previous_pipeline_);
     return last_pipeline_->second.get();
+  } else {
+    // Mix common draw differences for indexing only. Always verify all 104 bytes.
+    const uint32_t mix = uint32_t(key.vs ^ key.ps) ^ key.input_layout ^ key.blend[0] ^
+                         key.depth ^ key.raster ^ key.ps_variant;
+    bucket = &pipeline_buckets_[(mix * 2654435769u) >> 24];
+    const auto* hit = bucket->first;
+    if (!hit || !MatchesRecentPipeline(hit->first, key)) {
+      hit = bucket->second;
+      if (hit && !MatchesRecentPipeline(hit->first, key)) hit = nullptr;
+    }
+    if (hit) {
+      previous_pipeline_ = last_pipeline_;
+      last_pipeline_ = hit;
+      return hit->second.get();
+    }
   }
   const auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
@@ -2365,6 +2382,8 @@ plume::RenderPipeline* Pipelines::Get(const PipelineKey& key, const PipelineInpu
     } else if (got) {
       previous_pipeline_ = last_pipeline_;
       last_pipeline_ = &*it;
+      bucket->second = bucket->first;
+      bucket->first = last_pipeline_;
     }
     return got;
   }

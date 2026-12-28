@@ -87,13 +87,11 @@ constexpr uint32_t kDeclared = 640;  // the surface's declared width and height
 bool Matches(const EdramKey& key, uint32_t size_bits) {
   // The depth identity of the four cascades and nothing else: the main view's depth and the other side
   // views' have other pitches or formats, and no colour target takes part.
-  if (!key.depth || key.pitch != kPitch || key.samples != kSamples || key.reserved != 0 ||
-      key.base_tiles != kDepthBase ||
-      key.format != uint8_t(xe::DepthRenderTargetFormat::kD24S8)) {
-    return false;
-  }
-  // The declared size, where it is known: any other size at this key is not this view.
-  return size_bits == 0 || side_views::DeclaredSize(size_bits, kDeclared, kDeclared);
+  // Evaluate the layer-zero identity and size together, accepting any nonzero depth byte.
+  const EdramKey depth{kDepthBase, kPitch, key.depth,
+                       uint8_t(xe::DepthRenderTargetFormat::kD24S8), kSamples};
+  const bool size_ok = (size_bits == 0) | side_views::DeclaredSize(size_bits, kDeclared, kDeclared);
+  return (key.depth != 0) & (key == depth) & size_ok;
 }
 
 struct CascadeDensity {
