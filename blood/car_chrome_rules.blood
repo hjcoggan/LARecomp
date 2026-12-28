@@ -1,0 +1,227 @@
+/// Pure car_chrome_rules.h and the SmoothStep dependency from car_selfrefl_rules.h.
+/// Keep the first operand on unordered comparisons, including on AArch64.
+namespace car_chrome_rules
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a != a || b != b { return a }
+    if b < a { b } else { a }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a != a || b != b { return a }
+    if a < b { b } else { a }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    min_f32(max_f32(v, lo), hi)
+}
+
+priv fn smooth_step(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp_f32((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@export("la_cchrome_reflect_length")
+pub fn la_cchrome_reflect_length() -> f32 { 0.25 }
+
+@export("la_cchrome_sky_length")
+pub fn la_cchrome_sky_length() -> f32 { 0.20 }
+
+@export("la_cchrome_reflect_steps")
+pub fn la_cchrome_reflect_steps() -> i32 { 12 }
+
+@export("la_cchrome_sky_steps")
+pub fn la_cchrome_sky_steps() -> i32 { 8 }
+
+@export("la_cchrome_start_min")
+pub fn la_cchrome_start_min() -> f32 { f32.from_bits(0x3c03126f) } // 0.008f
+
+@export("la_cchrome_dark")
+pub fn la_cchrome_dark() -> f32 { f32.from_bits(0x3f666666) } // 0.90f
+
+@export("la_cchrome_full")
+pub fn la_cchrome_full() -> f32 { 0.25 }
+
+@export("la_cchrome_approach_span")
+pub fn la_cchrome_approach_span() -> f32 { 0.04 }
+
+@export("la_cchrome_normal_min")
+pub fn la_cchrome_normal_min() -> f32 { 0.03 }
+
+@export("la_cchrome_silhouette_taps")
+pub fn la_cchrome_silhouette_taps() -> i32 { 12 }
+
+@export("la_cchrome_ray_distance")
+pub fn la_cchrome_ray_distance(index: i32, steps: i32, length: f32) -> f32 {
+    let u = (index + 1).to_f32() / steps.to_f32()
+    max_f32(length * u * u.sqrt(), la_cchrome_start_min())
+}
+
+@export("la_cchrome_thickness")
+pub fn la_cchrome_thickness(depth: f32) -> f32 {
+    0.08 + 0.006 * depth
+}
+
+@export("la_cchrome_surface_slack")
+pub fn la_cchrome_surface_slack(depth: f32, history_height: f32, focal: f32, nv: f32) -> f32 {
+    let texel = depth * 2.0 / (history_height * max_f32(focal, 0.001))
+    let slope = min_f32(max_f32(1.0 - nv * nv, 0.0).sqrt() / max_f32(nv, 0.1), 8.0)
+    min_f32(1.5 * texel * slope, 0.03)
+}
+
+@export("la_cchrome_make_window_shape")
+pub fn la_cchrome_make_window_shape(depth: f32, thickness: f32, slack: f32,
+                                    mut out_bias: f32, mut out_ramp: f32,
+                                    mut out_fall: f32, mut out_thickness: f32) {
+    let ramp = min_f32(0.006 + 0.0015 * depth, 0.25 * thickness)
+    let bias = min_f32(0.004 + 0.0015 * depth + slack, 0.5 * thickness - ramp)
+    out_bias = bias
+    out_ramp = ramp
+    out_fall = 0.5 * thickness
+    out_thickness = thickness
+}
+
+@export("la_cchrome_agreement_tolerance")
+pub fn la_cchrome_agreement_tolerance(depth: f32, slack: f32) -> f32 {
+    0.015 + 0.005 * depth + slack
+}
+
+@export("la_cchrome_agreement")
+pub fn la_cchrome_agreement(stored: f32, depth: f32, slack: f32) -> f32 {
+    let tolerance = la_cchrome_agreement_tolerance(depth, slack)
+    1.0 - smooth_step(0.5 * tolerance, tolerance, (stored - depth).abs())
+}
+
+@export("la_cchrome_silhouette_offset")
+pub fn la_cchrome_silhouette_offset(index: i32, mut out_x: i32, mut out_y: i32) -> bool {
+    let xs: [i32; 12] = [-1, 0, 1, 0, -1, 1, -1, 1, -2, 0, 2, 0]
+    let ys: [i32; 12] = [0, -1, 0, 1, -1, -1, 1, 1, 0, -2, 0, 2]
+    if index < 0 || index >= 12 {
+        out_x = 0
+        out_y = 0
+        return false
+    }
+    out_x = xs[index.to_u64()]
+    out_y = ys[index.to_u64()]
+    true
+}
+
+@export("la_cchrome_texel_agreement")
+pub fn la_cchrome_texel_agreement(stored: f32, depth: f32, slack: f32) -> f32 {
+    if stored > 0.0 { la_cchrome_agreement(stored, depth, slack) } else { 0.0 }
+}
+
+@export("la_cchrome_silhouette_agreement")
+pub fn la_cchrome_silhouette_agreement(own: f32, stored: [f32], depth: f32, slack: f32) -> f32 {
+    let best = own
+    if best >= 1.0 { return best }
+    let k: u64 = 0
+    while k < 12 && k < stored.len() {
+        let candidate = la_cchrome_texel_agreement(stored[k], depth, slack)
+        best = max_f32(best, candidate)
+        k += 1
+    }
+    best
+}
+
+@export("la_cchrome_sky_direction")
+pub fn la_cchrome_sky_direction(nx: f32, ny: f32, nz: f32,
+                               mut out_x: f32, mut out_y: f32, mut out_z: f32) {
+    let x = nx
+    let y = ny + 1.0
+    let z = nz
+    let length = (x * x + y * y + z * z).sqrt()
+    if length < 0.2 {
+        out_x = 0.0
+        out_y = 1.0
+        out_z = 0.0
+        return
+    }
+    out_x = x / length
+    out_y = y / length
+    out_z = z / length
+}
+
+@export("la_cchrome_occlude")
+pub fn la_cchrome_occlude(colour: f32, weight: f32, strength: f32) -> f32 {
+    colour * (1.0 - la_cchrome_dark() * clamp_f32(weight * strength, 0.0, 1.0))
+}
+
+@export("la_cchrome_chrome_colour")
+pub fn la_cchrome_chrome_colour(ao: f32, sun: f32, env: f32, amb: f32, blend: f32,
+                               reflect_hit: f32, sky_hit: f32, strength: f32) -> f32 {
+    let e = la_cchrome_occlude(env, reflect_hit, strength)
+    let a = la_cchrome_occlude(amb, sky_hit, strength)
+    ao * sun * (e + (a - e) * blend)
+}
+
+test "constants" {
+    assert la_cchrome_reflect_length() == 0.25
+    assert la_cchrome_sky_length() == 0.20
+    assert la_cchrome_reflect_steps() == 12
+    assert la_cchrome_sky_steps() == 8
+    assert la_cchrome_start_min() == 0.008
+    assert la_cchrome_dark() == 0.90
+    assert la_cchrome_full() == 0.25
+    assert la_cchrome_approach_span() == 0.04
+    assert la_cchrome_normal_min() == 0.03
+    assert la_cchrome_silhouette_taps() == 12
+}
+
+test "ray distance, thickness and slack" {
+    assert la_cchrome_ray_distance(0, 12, 0.25) == 0.008
+    assert la_cchrome_ray_distance(11, 12, 0.25) == 0.25
+    assert la_cchrome_ray_distance(5, 12, 0.25) > 0.008
+    assert la_cchrome_thickness(0.0) == 0.08
+    assert la_cchrome_thickness(10.0) == 0.14
+    assert la_cchrome_surface_slack(6.7, 1080.0, 1.0, 1.0) == 0.0
+    assert la_cchrome_surface_slack(6.7, 1080.0, 1.0, 0.0) > 0.0
+    assert la_cchrome_surface_slack(f32.from_bits(0x7fc00000), 1080.0, 1.0, 1.0) != la_cchrome_surface_slack(f32.from_bits(0x7fc00000), 1080.0, 1.0, 1.0)
+}
+
+test "window shape and agreement" {
+    let bias: f32 = 0.0
+    let ramp: f32 = 0.0
+    let fall: f32 = 0.0
+    let thick: f32 = 0.0
+    la_cchrome_make_window_shape(6.7, 0.12, 0.0, mut bias, mut ramp, mut fall, mut thick)
+    assert thick == 0.12 && fall == 0.06 && ramp > 0.0 && bias > 0.0
+    assert la_cchrome_agreement_tolerance(0.0, 0.0) == 0.015
+    assert la_cchrome_agreement(6.7, 6.7, 0.0) == 1.0
+    assert la_cchrome_agreement(6.7 + 100.0, 6.7, 0.0) == 0.0
+    assert la_cchrome_texel_agreement(0.0, 6.7, 0.0) == 0.0
+    assert la_cchrome_texel_agreement(-1.0, 6.7, 0.0) == 0.0
+}
+
+test "silhouette offsets and agreement" {
+    let x: i32 = 0
+    let y: i32 = 0
+    assert la_cchrome_silhouette_offset(0, mut x, mut y) && x == -1 && y == 0
+    assert la_cchrome_silhouette_offset(11, mut x, mut y) && x == 0 && y == 2
+    assert !la_cchrome_silhouette_offset(12, mut x, mut y)
+    assert !la_cchrome_silhouette_offset(-1, mut x, mut y)
+    let stored: [f32; 12] = [0.0; 12]
+    assert la_cchrome_silhouette_agreement(1.0, stored, 6.7, 0.0) == 1.0
+    assert la_cchrome_silhouette_agreement(0.0, stored, 6.7, 0.0) == 0.0
+    let good: [f32; 12] = [0.0; 12]
+    good[3] = 6.7
+    assert la_cchrome_silhouette_agreement(0.0, good, 6.7, 0.0) == 1.0
+}
+
+test "sky direction, occlude and chrome colour" {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let z: f32 = 0.0
+    la_cchrome_sky_direction(0.0, 0.0, 0.0, mut x, mut y, mut z)
+    assert x == 0.0 && y == 1.0 && z == 0.0
+    la_cchrome_sky_direction(0.0, -1.0, 0.0, mut x, mut y, mut z)
+    assert x == 0.0 && y == 1.0 && z == 0.0
+    la_cchrome_sky_direction(0.0, 1.0, 0.0, mut x, mut y, mut z)
+    assert x == 0.0 && y == 1.0 && z == 0.0
+    assert la_cchrome_occlude(1.0, 0.0, 1.0) == 1.0
+    assert la_cchrome_occlude(1.0, 1.0, 1.0) == f32.from_bits(0x3dccccd0)
+    assert la_cchrome_occlude(1.0, 2.0, 1.0) == f32.from_bits(0x3dccccd0)
+    assert la_cchrome_occlude(1.0, -1.0, 1.0) == 1.0
+    assert la_cchrome_chrome_colour(1.0, 1.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0) == 0.5
+    assert la_cchrome_chrome_colour(1.0, 1.0, 0.5, 0.5, 1.0, 0.0, 0.0, 1.0) == 0.5
+}

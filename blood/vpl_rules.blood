@@ -1,0 +1,66 @@
+/// Pure virtual point light rules from src/gpu/vpl_rules.h.
+namespace vpl_rules
+
+priv fn maximum(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) { return a }
+    if a < b { b } else { a }
+}
+
+priv fn saturate(x: f32) -> f32 {
+    if std.f32.is_nan(x) { return x }
+    if x > 1.0 { return 1.0 }
+    maximum(x, 0.0)
+}
+
+@export("la_vpl_history_weight")
+pub fn la_vpl_history_weight(seconds: f64) -> f32 {
+    if !(seconds >= 0.0 && seconds <= 0.25) { return 1.0 }
+    let history = f32.from_bits(0x3d99999a).to_f64()
+    (-std.f64.expm1(-seconds / history)).to_f32()
+}
+
+@export("la_vpl_ground_distance")
+pub fn la_vpl_ground_distance(height: f32, down: f32, reach: f32) -> f32 {
+    let distance = height / maximum(down, f32.from_bits(0x3a83126f))
+    if std.f32.is_nan(reach) || std.f32.is_nan(distance) { return reach }
+    if distance < reach { distance } else { reach }
+}
+
+@export("la_vpl_step_distance")
+pub fn la_vpl_step_distance(reach: f32, index: u32) -> f32 {
+    let fraction = index.to_f32() / 28.0
+    maximum(f32.from_bits(0x3d23d70a), reach * fraction * fraction)
+}
+
+@export("la_vpl_within_depth_thickness")
+pub fn la_vpl_within_depth_thickness(beam: f32, surface: f32) -> bool {
+    beam >= surface && beam - surface <= maximum(f32.from_bits(0x3e0f5c29), surface * f32.from_bits(0x3c9374bc))
+}
+
+@export("la_vpl_energy")
+pub fn la_vpl_energy(incident: f32, albedo: f32, footprint: f32) -> f32 {
+    maximum(incident, 0.0) * saturate(albedo) * (0.25 * footprint * footprint)
+}
+
+@export("la_vpl_falloff")
+pub fn la_vpl_falloff(distance_sq: f32, footprint: f32) -> f32 {
+    let size_sq = footprint * footprint
+    let window = saturate(1.0 - distance_sq / (9.0 * size_sq))
+    window * window / (distance_sq + size_sq)
+}
+
+@export("la_vpl_receiver_share")
+pub fn la_vpl_receiver_share(receiver: u32, source: u32, cabin: bool) -> f32 {
+    if cabin || (receiver != 0 && receiver == source) { return 0.0 }
+    if receiver != 0 { f32.from_bits(0x3eb33333) } else { 1.0 }
+}
+
+/// SurfaceBeam.Pack supplies packed0. Flags: bit 0 reset, 1 neon, 2 world.
+@export("la_vpl_pack_beam_meta")
+pub fn la_vpl_pack_beam_meta(packed0: u32, law: u32, index: u32, stencil: u32, flags: u32, mut meta: [u32]) {
+    if meta.len() < 4 { return }
+    meta[0] = index
+    meta[1] = flags & 1
+    meta[2] = stencil
+    meta[3] = law | ((flags & 6) << 1) | ((packed0 >> 16) & 0x70)
+}

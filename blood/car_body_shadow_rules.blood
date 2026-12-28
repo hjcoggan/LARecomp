@@ -1,0 +1,129 @@
+/// Pure rules from src/gpu/car_body_shadow_rules.h.
+namespace car_body_shadow_rules
+
+@export("la_cbshadow_distance")
+pub fn la_cbshadow_distance() -> f32 { 115.0 }
+
+/// Input bits: player, other, trace available, skip decal, game decal.
+/// Output bits: player, other, skip.
+@export("la_cbshadow_select_settings")
+pub fn la_cbshadow_select_settings(flags: u32) -> u32 {
+    if (flags & 8) != 0 { return 4 }
+    if (flags & 20) != 4 { return 0 }
+    flags & 3
+}
+
+@export("la_cbshadow_active")
+pub fn la_cbshadow_active(settings: u32) -> bool {
+    (settings & 3) != 0 && (settings & 4) == 0
+}
+
+@export("la_cbshadow_dot")
+pub fn la_cbshadow_dot(x: f32, y: f32, z: f32, a: f32, b: f32, c: f32) -> f32 {
+    x * a + y * b + z * c
+}
+
+priv fn lesser(a: f32, b: f32) -> f32 {
+    if a != a || b != b { return a }
+    if b < a { b } else { a }
+}
+
+priv fn greater(a: f32, b: f32) -> f32 {
+    if a != a || b != b { return a }
+    if a < b { b } else { a }
+}
+
+/// Bounds and part are low.xyz then high.xyz. World is four rows of xyz.
+/// Like Include<float[4][4]>, round products before accumulating in double.
+@export("la_cbshadow_include")
+pub fn la_cbshadow_include(mut bounds: [f32], valid: bool, world: [f32], part: [f32]) -> bool {
+    if bounds.len() != 6 || world.len() != 12 || part.len() != 6 { return false }
+    let i: u64 = 0
+    while i < 3 {
+        let a = world[9+i].to_f64()
+        let b = a
+        let j: u64 = 0
+        while j < 3 {
+            let left = part[j] * world[3*j+i]
+            let right = part[3+j] * world[3*j+i]
+            a += lesser(left, right).to_f64()
+            b += greater(left, right).to_f64()
+            j += 1
+        }
+        bounds[i] = if valid { lesser(bounds[i], a.to_f32()) } else { a.to_f32() }
+        bounds[3+i] = if valid { greater(bounds[3+i], b.to_f32()) } else { b.to_f32() }
+        i += 1
+    }
+    true
+}
+
+/// Box: centre, three axes, half extents. Each trace has six bounds
+/// floats and two metadata words (valid, owner). All ones means no match.
+@export("la_cbshadow_match_trace_bounds")
+pub fn la_cbshadow_match_trace_bounds(body: [f32], owner: u32, bounds: [f32], meta: [u32]) -> u64 {
+    let none: u64 = 0xffffffffffffffff
+    if body.len() != 15 || bounds.len() % 6 != 0 || meta.len() != bounds.len() / 3 { return none }
+    let best = none
+    let radius = f32.from_bits(0x3ee66666)
+    let nearest = radius * radius
+    let tied = false
+    let i: u64 = 0
+    while i < meta.len() / 2 {
+        let id = meta[2*i+1]
+        let valid = meta[2*i] != 0
+        let base = 6*i
+        i += 1
+        if !valid || (id != 0 && id != owner) || (id == 0 && owner == 1) { continue }
+        let delta: [f32; 3] = [0.0; 3]
+        let width: f32 = 0.0
+        let length: f32 = 0.0
+        let j: u64 = 0
+        while j < 3 {
+            let lo = bounds[base+j]
+            let hi = bounds[base+3+j]
+            delta[j] = (lo + hi) * 0.5 - body[j]
+            width += (hi - lo) * body[3+j].abs()
+            length += (hi - lo) * body[9+j].abs()
+            j += 1
+        }
+        let y = la_cbshadow_dot(delta[0], delta[1], delta[2], body[6], body[7], body[8])
+        if !(width >= body[12] && length >= body[14] && y.abs() <= 2.0 * body[13]) { continue }
+        let x = la_cbshadow_dot(delta[0], delta[1], delta[2], body[3], body[4], body[5])
+        let z = la_cbshadow_dot(delta[0], delta[1], delta[2], body[9], body[10], body[11])
+        if !(x.abs() < body[12] && z.abs() < body[14]) { continue }
+        let distance = if id != 0 { -1.0 } else { x * x + z * z }
+        if distance < nearest {
+            nearest = distance
+            best = i - 1
+            tied = false
+        } else if distance == nearest {
+            tied = true
+        }
+    }
+    if tied { none } else { best }
+}
+
+/// Sorted pairs of key and flags (owned bit 0, submitted bit 1).
+/// Returns the C++ DecalHandoff ordinal.
+@export("la_cbshadow_handoff")
+pub fn la_cbshadow_handoff(coverage: [u32], key: u32, applied: bool) -> u32 {
+    if key == 0 { return 0 }
+    let lo: u64 = 0
+    let hi = coverage.len() / 2
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if coverage[2*mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    let first = 2*lo
+    if first + 1 >= coverage.len() || coverage[first] != key { return 1 }
+    if first + 2 < coverage.len() && coverage[first+2] == key { return 2 }
+    let flags = coverage[first+1]
+    if (flags & 1) == 0 { return 3 }
+    if applied && (flags & 2) != 0 { 5 } else { 4 }
+}
+
+test "skip takes precedence over game decal" {
+    assert la_cbshadow_select_settings(31) == 4
+    assert !la_cbshadow_active(7)
+    assert la_cbshadow_active(la_cbshadow_select_settings(7))
+}

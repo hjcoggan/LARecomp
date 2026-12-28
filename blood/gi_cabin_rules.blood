@@ -1,0 +1,130 @@
+/// Pure cabin lighting rules from src/gpu/gi_cabin_rules.h.
+/// Positions and bounds have three elements. Shader rows have eight.
+namespace gi_cabin_rules
+
+@export("la_gicabin_saturate")
+pub fn la_gicabin_saturate(x: f32) -> f32 {
+    saturate(x)
+}
+
+@export("la_gicabin_smooth_step")
+pub fn la_gicabin_smooth_step(a: f32, b: f32, x: f32) -> f32 {
+    let t = la_gicabin_saturate((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@export("la_gicabin_off_rows")
+pub fn la_gicabin_off_rows(mut rows: [f32]) {
+    if rows.len() < 8 { return }
+    let i: u64 = 0
+    while i < 7 {
+        rows[i] = 0.0
+        i += 1
+    }
+    rows[3] = 1.0
+    rows[7] = f32.from_bits(0x3d75c28f)
+}
+
+@export("la_gicabin_interior_weight")
+pub fn la_gicabin_interior_weight(eye: [f32], lo: [f64], hi: [f64]) -> f32 {
+    if eye.len() < 3 || lo.len() < 3 || hi.len() < 3 { return 0.0 }
+    let grow = f32.from_bits(0x3dcccccd).to_f64()
+    let i: u64 = 0
+    while i < 3 {
+        let p = eye[i].to_f64()
+        if !(p >= lo[i] - grow && p <= hi[i] + grow) { return 0.0 }
+        i += 1
+    }
+    let h = (hi[1] - eye[1].to_f64()).to_f32()
+    la_gicabin_smooth_step(0.0, f32.from_bits(0x3d4ccccd), h) *
+        (1.0 - la_gicabin_smooth_step(f32.from_bits(0x3f0ccccd), 0.75, h))
+}
+
+@export("la_gicabin_cabin_share")
+pub fn la_gicabin_cabin_share(interior: f32, closed: f32) -> f32 {
+    let k = la_gicabin_saturate(interior) * la_gicabin_saturate(closed)
+    f32.from_bits(0x3e99999a) * k + (1.0 - k)
+}
+
+/// Flags: bit 0 enabled, bit 1 valid box.
+@export("la_gicabin_make_rows")
+pub fn la_gicabin_make_rows(flags: u32, eye: [f32], lo: [f64], hi: [f64], closed: f32, mut rows: [f32]) {
+    if rows.len() < 8 { return }
+    la_gicabin_off_rows(mut rows)
+    if (flags & 3) != 3 || eye.len() < 3 || lo.len() < 3 || hi.len() < 3 { return }
+    let i: u64 = 0
+    while i < 3 {
+        if !std.f32.is_finite(eye[i]) || !std.f64.is_finite(lo[i]) ||
+            !std.f64.is_finite(hi[i]) || !(hi[i] > lo[i]) { return }
+        i += 1
+    }
+    let share = la_gicabin_cabin_share(la_gicabin_interior_weight(eye, lo, hi), closed)
+    if !(share < 1.0) { return }
+    rows[3] = share
+    i = 0
+    while i < 3 {
+        rows[i] = lo[i].to_f32()
+        rows[i + 4] = hi[i].to_f32()
+        i += 1
+    }
+}
+
+priv fn saturate(x: f32) -> f32 {
+    if std.f32.is_nan(x) { return x }
+    if x < 0.0 { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    x
+}
+
+priv fn axis_weight(p: f32, lo: f32, hi: f32, edge: f32) -> f32 {
+    let a = p - lo
+    let b = hi - p
+    let d = a
+    if !std.f32.is_nan(a) && !std.f32.is_nan(b) && b < a { d = b }
+    let floor = f32.from_bits(0x38d1b717)
+    let e = edge
+    if !std.f32.is_nan(edge) && edge < floor { e = floor }
+    let t = saturate(d / e)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@export("la_gicabin_edge_weight")
+pub fn la_gicabin_edge_weight(pos: [f32], lo: [f32], hi: [f32], edge: f32) -> f32 {
+    if pos.len() < 3 || lo.len() < 3 || hi.len() < 3 { return 0.0 }
+    let w: f32 = 1.0
+    let i: u64 = 0
+    while i < 3 {
+        w *= axis_weight(pos[i], lo[i], hi[i], edge)
+        i += 1
+    }
+    w
+}
+
+@export("la_gicabin_is_cabin_surface")
+pub fn la_gicabin_is_cabin_surface(cls: u32, flags: u32) -> bool {
+    let c = cls & 255
+    (flags & 4) != 0 && c != 0 && c != 8 && c != 9 && c != 11 && c != 13
+}
+
+@export("la_gicabin_term")
+pub fn la_gicabin_term(rows: [f32], pos: [f32]) -> f32 {
+    if rows.len() < 8 || pos.len() < 3 || !(rows[3] < 1.0) { return 1.0 }
+    let w: f32 = 1.0
+    let i: u64 = 0
+    while i < 3 {
+        w *= axis_weight(pos[i], rows[i], rows[i + 4], rows[7])
+        i += 1
+    }
+    1.0 + (rows[3] - 1.0) * w
+}
+
+@export("la_gicabin_share_for")
+pub fn la_gicabin_share_for(rows: [f32], pos: [f32], cls: u32, flags: u32) -> f32 {
+    if la_gicabin_is_cabin_surface(cls, flags) { la_gicabin_term(rows, pos) } else { 1.0 }
+}
+
+@export("la_gicabin_pack_material_slot")
+pub fn la_gicabin_pack_material_slot(info: u32, slot: u32) -> u32 {
+    let s = if slot < 0xffff { slot } else { 0xffff }
+    (info & 0xffff) | (s << 16)
+}
