@@ -702,7 +702,10 @@ void Walker::RunWalk() {
       idle_[i] = 0;
       continue;
     }
-    const uint32_t phases = tap::g_slots[i].phases.exchange(0, std::memory_order_relaxed);
+    const uint32_t phases =
+        tap::g_slots[i].phases.load(std::memory_order_relaxed) != 0
+            ? tap::g_slots[i].phases.exchange(0, std::memory_order_relaxed)
+            : 0;
     if (phases == 0) {
       if (++idle_[i] >= kIdleWalks) {
         uint32_t expected = vehicle;

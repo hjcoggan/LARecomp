@@ -259,6 +259,10 @@ bool SameInputSlot(const plume::RenderInputSlot& a, const plume::RenderInputSlot
 }
 
 bool SameIndexBuffer(const plume::RenderIndexBufferView& a, const plume::RenderIndexBufferView& b) {
+  // vkCmdBindIndexBuffer takes only (buffer, offset, indexType); size is unused on Vulkan.
+  if (ActiveBackend() == Backend::kVulkan) {
+    return SameBuffer(a.buffer, b.buffer) && a.format == b.format;
+  }
   if constexpr (std::has_unique_object_representations_v<plume::RenderIndexBufferView>) {
     return std::memcmp(&a, &b, sizeof(a)) == 0;
   }
@@ -834,15 +838,20 @@ void Scene::ListState::BindConstants(plume::RenderCommandList* list, const Prepa
 
 void Scene::ListState::BindVertexBuffers(plume::RenderCommandList* list, const DrawGeometry& g,
                                          const plume::RenderInputSlot* slots) {
+  const bool vulkan = ActiveBackend() == Backend::kVulkan;
   const auto* previous_slots = vertex_slots;
   vertex_slots = slots;
+  // vkCmdBindVertexBuffers takes only (buffer, offset); stride is baked into the pipeline
+  // and size is unused on Vulkan. Lower-slot binds also leave higher slots intact.
   const auto unchanged = [&](uint32_t i) {
-    return SameBuffer(vertex_views[i].buffer, g.vertex_views[i].buffer) &&
-           vertex_views[i].size == g.vertex_views[i].size &&
-           (previous_slots == slots || SameInputSlot(previous_slots[i], slots[i]));
+    if (!SameBuffer(vertex_views[i].buffer, g.vertex_views[i].buffer)) {
+      return false;
+    }
+    return vulkan || (vertex_views[i].size == g.vertex_views[i].size &&
+                      (previous_slots == slots || SameInputSlot(previous_slots[i], slots[i])));
   };
   const uint32_t previous = vertex_slot_count;
-  vertex_slot_count = g.slot_count;
+  vertex_slot_count = vulkan ? std::max(previous, g.slot_count) : g.slot_count;
   uint32_t first = 0;
   while (first < std::min(previous, g.slot_count) && unchanged(first)) {
     ++first;

@@ -615,9 +615,13 @@ struct AmbientViewState {
         // Rear LOD prep owns this bit. The update thread owns other bits in the byte.
         std::atomic_ref flags(base[item + kItemLodFlags]);
         if (mirror_lod_flag) {
-            flags.fetch_or(kMirrorLodFlag, std::memory_order_relaxed);
+            if ((flags.load(std::memory_order_relaxed) & kMirrorLodFlag) == 0) {
+                flags.fetch_or(kMirrorLodFlag, std::memory_order_relaxed);
+            }
         } else {
-            flags.fetch_and(uint8_t(~kMirrorLodFlag), std::memory_order_relaxed);
+            if ((flags.load(std::memory_order_relaxed) & kMirrorLodFlag) != 0) {
+                flags.fetch_and(uint8_t(~kMirrorLodFlag), std::memory_order_relaxed);
+            }
         }
     }
 };
