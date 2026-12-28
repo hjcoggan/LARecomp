@@ -1136,7 +1136,9 @@ EdramTargets::Target* EdramTargets::Get(const EdramKey& key, uint32_t height, Sc
     const plume::RenderTextureBarrier before[] = {
         plume::RenderTextureBarrier(old.get(), plume::RenderTextureLayout::COPY_SOURCE),
         plume::RenderTextureBarrier(t.texture.get(), plume::RenderTextureLayout::COPY_DEST)};
-    list->barriers(plume::RenderBarrierStage::COPY, before, 2);
+    // FrameLayers may have just copied from the old texture. Another copy only reads it.
+    const uint32_t first = old_layout == plume::RenderTextureLayout::COPY_SOURCE ? 1u : 0u;
+    list->barriers(plume::RenderBarrierStage::COPY, before + first, 2u - first);
     if (key.depth) {
       // Depth and stencil are separate planes on D3D12; copied one by one.
       for (uint32_t plane = 0; plane < 2; ++plane) {
@@ -1151,7 +1153,7 @@ EdramTargets::Target* EdramTargets::Get(const EdramKey& key, uint32_t height, Sc
                               nullptr);
     }
     t.layout = plume::RenderTextureLayout::COPY_DEST;
-    stats_.barriers += 2;
+    stats_.barriers += 2u - first;
   }
   ++stats_.grown;
   if (larecomp::vinyl_trace::Enabled() && (key.pitch == 1040 || key.pitch == 1024)) {

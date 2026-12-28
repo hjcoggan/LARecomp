@@ -354,13 +354,15 @@ struct RenderPassKey {
   VkSampleCountFlagBits depth_samples = VK_SAMPLE_COUNT_1_BIT;
   uint8_t depth_read_only = 0;
   uint8_t prefer_none_read_only = 0;
+  // Only standalone passes have no draws. NONE preserves untouched attachments.
+  bool skip_untouched = false;
   uint16_t clear_mask = 0;
 
   bool operator==(const RenderPassKey& o) const {
     return device == o.device && color_count == o.color_count &&
            color_formats == o.color_formats && color_samples == o.color_samples &&
            depth_format == o.depth_format && depth_samples == o.depth_samples &&
-           depth_read_only == o.depth_read_only &&
+           depth_read_only == o.depth_read_only && skip_untouched == o.skip_untouched &&
            prefer_none_read_only == o.prefer_none_read_only && clear_mask == o.clear_mask;
   }
 };
@@ -370,7 +372,8 @@ struct RenderPassKeyHash {
     uint64_t h = uint64_t(reinterpret_cast<uintptr_t>(k.device)) ^
                  (uint64_t(k.color_count) << 1) ^ (uint64_t(k.clear_mask) << 8) ^
                  (uint64_t(k.depth_format) << 24) ^ (uint64_t(k.depth_samples) << 40) ^
-                 (uint64_t(k.depth_read_only) << 48) ^ (uint64_t(k.prefer_none_read_only) << 49);
+                 (uint64_t(k.depth_read_only) << 48) ^ (uint64_t(k.prefer_none_read_only) << 49) ^
+                 (uint64_t(k.skip_untouched) << 50);
     for (uint32_t i = 0; i < k.color_count; ++i) {
       h ^= uint64_t(k.color_formats[i]) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^= uint64_t(k.color_samples[i]) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -406,6 +409,10 @@ inline VkRenderPass GetOrCreateClearRenderPass(const RenderPassKey& key) {
     att.samples = key.color_samples[i];
     att.loadOp = (key.clear_mask & (1u << i)) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    if (key.skip_untouched && att.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+    }
     att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -420,7 +427,11 @@ inline VkRenderPass GetOrCreateClearRenderPass(const RenderPassKey& key) {
     auto& att = attachments[att_count++];
     att.format = key.depth_format;
     att.samples = key.depth_samples;
-    if (key.depth_read_only) {
+    // Keep combined depth/stencil together if either aspect is cleared.
+    if (key.skip_untouched && !(key.clear_mask & (3u << 8))) {
+      att.loadOp = att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+      att.storeOp = att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+    } else if (key.depth_read_only) {
       att.loadOp = key.prefer_none_read_only ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_LOAD;
       att.storeOp = key.prefer_none_read_only ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_STORE;
       att.stencilLoadOp = att.loadOp;

@@ -185,11 +185,13 @@ struct FetchMemoKey {
 // resource or set is replaced, including if a replacement could reuse the same address.
 struct DescriptorBinding {
   bool Update(bool enabled, const void* object, uint64_t bytes = 0) {
-    const bool changed = !enabled || !valid || resource != object || range != bytes;
+    if (enabled && valid && resource == object && range == bytes) {
+      return false;
+    }
     resource = object;
     range = bytes;
     valid = true;
-    return changed;
+    return true;
   }
 
   const void* resource = nullptr;

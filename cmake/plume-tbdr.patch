@@ -47,7 +47,7 @@
          if (vk != VK_NULL_HANDLE) {
              vkDestroyFramebuffer(device->vk, vk, nullptr);
          }
-@@ -3055,7 +3085,102 @@
+@@ -3055,7 +3085,103 @@
          }
      }
  
@@ -116,6 +116,7 @@
 +        key.depth_samples = meta.depth_samples;
 +        key.depth_read_only = fb->depthAttachmentReadOnly ? 1 : 0;
 +        key.prefer_none_read_only = fb->device->loadStoreOpNoneSupported ? 1 : 0;
++        key.skip_untouched = fb->device->loadStoreOpNoneSupported;
 +        key.clear_mask = mask;
 +        VkRenderPass rp = mcla::gpu::plume_tbdr::GetOrCreateClearRenderPass(key);
 +        if (rp == VK_NULL_HANDLE) {
@@ -150,7 +151,7 @@
          if (vk != VK_NULL_HANDLE) {
              vkFreeCommandBuffers(queue->device->vk, commandPool, 1, &vk);
          }
-@@ -3066,6 +3190,7 @@
+@@ -3066,6 +3191,7 @@
      }
  
      void VulkanCommandList::begin() {
@@ -158,7 +159,7 @@
          vkResetCommandBuffer(vk, 0);
  
          VkCommandBufferBeginInfo beginInfo = {};
-@@ -3081,6 +3206,7 @@
+@@ -3081,6 +3207,7 @@
  
      void VulkanCommandList::end() {
          endActiveRenderPass();
@@ -166,7 +167,7 @@
  
          VkResult res = vkEndCommandBuffer(vk);
          if (res != VK_SUCCESS) {
-@@ -3104,11 +3230,25 @@
+@@ -3104,11 +3231,25 @@
  
          endActiveRenderPass();
  
@@ -194,7 +195,7 @@
          thread_local std::vector<VkBufferMemoryBarrier> bufferMemoryBarriers;
          thread_local std::vector<VkImageMemoryBarrier> imageMemoryBarriers;
          bufferMemoryBarriers.clear();
-@@ -3128,6 +3268,9 @@
+@@ -3128,6 +3269,9 @@
              bufferMemoryBarrier.size = interfaceBuffer->desc.size;
              bufferMemoryBarriers.emplace_back(bufferMemoryBarrier);
              srcStageMask |= toStageFlags(interfaceBuffer->barrierStages, geometryEnabled, accelerationStructureEnabled, rtEnabled);
@@ -204,7 +205,7 @@
  
              // The builds write these buffers from the build stage, whatever stages the buffer was last barriered for.
              if (accelerationStructureEnabled && (interfaceBuffer->desc.flags & (RenderBufferFlag::ACCELERATION_STRUCTURE | RenderBufferFlag::ACCELERATION_STRUCTURE_SCRATCH))) {
-@@ -3140,20 +3283,39 @@
+@@ -3140,20 +3284,39 @@
          for (uint32_t i = 0; i < textureBarriersCount; i++) {
              const RenderTextureBarrier &textureBarrier = textureBarriers[i];
              VulkanTexture *interfaceTexture = static_cast<VulkanTexture *>(textureBarrier.texture);
@@ -249,7 +250,7 @@
              interfaceTexture->textureLayout = textureBarrier.layout;
              interfaceTexture->barrierStages = stages;
          }
-@@ -3161,6 +3323,8 @@
+@@ -3161,6 +3324,8 @@
          if (bufferMemoryBarriers.empty() && imageMemoryBarriers.empty()) {
              return;
          }
@@ -258,7 +259,7 @@
  
          vkCmdPipelineBarrier(vk, srcStageMask, dstStageMask, 0, 0, nullptr, uint32_t(bufferMemoryBarriers.size()), bufferMemoryBarriers.data(), uint32_t(imageMemoryBarriers.size()), imageMemoryBarriers.data());
      }
-@@ -3318,6 +3482,20 @@
+@@ -3318,6 +3483,20 @@
              // Input slots aren't actually used by Vulkan as the stride is baked into the pipeline, but we validate it for the sake of consistency with D3D12.
              assert(inputSlots != nullptr);
  
@@ -279,7 +280,7 @@
              thread_local std::vector<VkBuffer> bufferVector;
              thread_local std::vector<VkDeviceSize> offsetVector;
              bufferVector.clear();
-@@ -3432,6 +3610,24 @@
+@@ -3432,6 +3611,24 @@
          assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
          assert((clearRectsCount == 0) || (clearRects != nullptr));
  
@@ -304,7 +305,7 @@
          checkActiveRenderPass();
  
          thread_local std::vector<VkClearRect> rectVector;
-@@ -3452,6 +3648,29 @@
+@@ -3452,6 +3649,29 @@
          assert(targetFramebuffer != nullptr);
          assert((clearRectsCount == 0) || (clearRects != nullptr));
  
@@ -334,7 +335,7 @@
          checkActiveRenderPass();
  
          thread_local std::vector<VkClearRect> rectVector;
-@@ -3494,6 +3713,8 @@
+@@ -3494,6 +3714,8 @@
  
          const VulkanTexture *dstTexture = static_cast<const VulkanTexture *>(dstLocation.texture);
          const VulkanTexture *srcTexture = static_cast<const VulkanTexture *>(srcLocation.texture);
@@ -343,7 +344,7 @@
          const VulkanBuffer *dstBuffer = static_cast<const VulkanBuffer *>(dstLocation.buffer);
          const VulkanBuffer *srcBuffer = static_cast<const VulkanBuffer *>(srcLocation.buffer);
          if ((dstLocation.type == RenderTextureCopyType::SUBRESOURCE) && (srcLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT)) {
-@@ -3628,6 +3849,8 @@
+@@ -3628,6 +3850,8 @@
  
          const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
          const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
@@ -352,7 +353,7 @@
          VkImageLayout srcLayout = toImageLayout(src->textureLayout);
          VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
          VkImageCopy imageCopy = {};
-@@ -3665,8 +3888,11 @@
+@@ -3665,8 +3889,11 @@
          thread_local std::vector<VkImageResolve> imageResolves;
          imageResolves.clear();
  
@@ -364,7 +365,7 @@
          VkImageLayout srcLayout = toImageLayout(src->textureLayout);
          VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
          VkImageResolve imageResolve = {};
-@@ -3906,6 +4132,69 @@
+@@ -3906,6 +4133,69 @@
          assert(targetFramebuffer != nullptr);
          
          if (activeRenderPass == VK_NULL_HANDLE) {
@@ -434,7 +435,7 @@
              VkRenderPassBeginInfo beginInfo = {};
              beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
              beginInfo.renderPass = targetFramebuffer->renderPass;
-@@ -5245,6 +5534,7 @@
+@@ -5245,6 +5535,7 @@
          }
  
          if (vk != VK_NULL_HANDLE) {

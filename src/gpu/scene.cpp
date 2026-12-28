@@ -1,6 +1,7 @@
 // MCLA GPU renderer -- the replay of the guest's frames. See scene.h.
 
 #include "scene.h"
+#include "xxhash_inline.h"
 #include "depth_offset_rules.h"
 #include "denoiser_reference_request.h"
 #include "denoiser_setting.h"
@@ -1061,7 +1062,6 @@ void Scene::BeginFrame(plume::RenderCommandList* list, uint32_t slot) {
   }
   // Uploads of the previous frame live in another slot's memory.
   ForgetDeviceUploads();
-  last_shared_span_ = UploadSpan{};
   variant_uploads_.ForgetSpans();
   draws_since_flush_ = 0;
 }
@@ -1085,7 +1085,6 @@ void Scene::EndFrame(plume::RenderCommandList* list) {
   ResetListState();
   list_ = nullptr;
   ForgetDeviceUploads();
-  last_shared_span_ = UploadSpan{};
   variant_uploads_.ForgetSpans();
   draws_since_flush_ = 0;
 }
@@ -1812,7 +1811,7 @@ void Scene::OnDraw(const uint8_t* payload, plume::RenderCommandList* list, bool 
         NoteAmbientOcclusion(banks, d, r.vs_identity, r.ps_identity, view);
       }
       if (consumers && local_shadow_ && local_shadow_->wants_draws()) {
-        NoteLocalShadow(banks, last_shared_, d);
+        NoteLocalShadow(banks, recent_shared_.Last(), d);
       }
       if (d.ui_layer != FrameLayers::DrawAction::kNone) {
         UiLayersBeforeDraw(d.ui_layer, list);
@@ -2937,7 +2936,7 @@ void Scene::NoteAmbientOcclusion(const ConstantBanks::Banks& banks, const Prepar
     frame.primitive = d.primitive;
     frame.stencil_ids = draw.stencil_ids;
     frame.cache = geometry_;
-    frame.shared = &last_shared_;  // the draw's texture slots (the environment map's, for the ray traced cars' light): Prepare uploaded them for this draw
+    frame.shared = &recent_shared_.Last();  // the draw's texture slots (the environment map's, for the ray traced cars' light): Prepare uploaded them for this draw
     frame.viewport = &d.viewport;  // where the draw landed (the glass overlay repeats it: mirror_overlay.h)
     frame.world_min_depth = d.world_min_depth;
     frame.depth_word = d.key.depth;
@@ -2983,7 +2982,7 @@ void Scene::NoteLocalShadow(const ConstantBanks::Banks& banks, const SharedConst
   draw.input_layout = d.input_layout;
   draw.geometry = &d.geometry;
   draw.banks = &banks;
-  draw.shared = &shared;  // the block Prepare uploaded for this draw: UploadConstants keeps it in last_shared_
+  draw.shared = &shared;  // the block Prepare uploaded for this draw: UploadConstants keeps it in recent_shared_.Last()
   draw.ps_constants = d.ps_constants;
   draw.stencil_ids = temporal::StencilIdsWritten(d.state);
   local_shadow_->OnMainDraw(draw);
@@ -3284,8 +3283,19 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
     return false;
   }
   DeviceUpload& u = last_device_upload_.Find(device_uploads_, device, device_cache_);
-  const bool vs_dirty = u.vs_version != banks.vs_version;
-  const bool ps_dirty = u.ps_version != banks.ps_version;
+  auto reuse = [](auto& recent, const auto& bank, uint64_t version, uint64_t& uploaded,
+                  UploadSpan& span, uint64_t& hash) {
+    if (uploaded == version) return true;
+    hash = XXH3_64bits(bank.data(), bank.size());
+    const UploadSpan hit = recent.Find(bank, hash);
+    if (!hit) return false;
+    span = hit;
+    uploaded = version;
+    return true;
+  };
+  uint64_t vs_hash = 0, ps_hash = 0;
+  const bool vs_dirty = !reuse(recent_vs_, banks.vs, banks.vs_version, u.vs_version, u.vs, vs_hash);
+  const bool ps_dirty = !reuse(recent_ps_, banks.ps, banks.ps_version, u.ps_version, u.ps, ps_hash);
   constexpr uint64_t kBankBytes = guest::kConstantBankBytes;
   static_assert(kBankBytes % kConstantAlignment == 0);
   UploadSpan pair;
@@ -3301,6 +3311,7 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
       return false;
     }
     SwapBankToHost(banks.vs.data(), span.cpu);
+    recent_vs_.Insert(span, vs_hash) = banks.vs;
     u.vs = span;
     u.vs_version = banks.vs_version;
     ++window_.constant_uploads;
@@ -3315,6 +3326,7 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
       return false;
     }
     SwapBankToHost(banks.ps.data(), span.cpu);
+    recent_ps_.Insert(span, ps_hash) = banks.ps;
     u.ps = span;
     u.ps_version = banks.ps_version;
     ++window_.constant_uploads;
@@ -3325,16 +3337,19 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
   if (d.shared_constants) {
     return true;
   }
-  if (!last_shared_span_ || std::memcmp(&last_shared_, &shared, sizeof(shared)) != 0) {
+  // Small shared blocks usually match or differ early. Skip hashing them.
+  d.shared_constants = recent_shared_.Find(shared, 0);
+  if (!d.shared_constants) {
     UploadSpan span = upload_->Allocate(slot_, sizeof(SharedConstants), kConstantAlignment);
     if (!span) {
       return false;
     }
+    auto& shadow = recent_shared_.Insert(span, 0);
 #if defined(__clang__) && defined(__aarch64__)
     // Fan each chunk out to both destinations while it is still in registers.
     // Earlier draws retain their entire span, even when only one slot changed.
     const auto* src = reinterpret_cast<const unsigned char*>(&shared);
-    auto* cached = reinterpret_cast<unsigned char*>(&last_shared_);
+    auto* cached = reinterpret_cast<unsigned char*>(&shadow);
     constexpr size_t bulk = sizeof(shared) / 64 * 64;
     for (size_t i = 0; i < bulk; i += 64) {
       unsigned char chunk[64];
@@ -3346,13 +3361,12 @@ bool Scene::UploadConstants(uint32_t device, const ConstantBanks::Banks& banks,
     __builtin_memcpy_inline(cached + bulk, src + bulk, sizeof(shared) - bulk);
 #else
     std::memcpy(span.cpu, &shared, sizeof(shared));
-    last_shared_ = shared;
+    std::memcpy(&shadow, &shared, sizeof(shared));
 #endif
-    last_shared_span_ = span;
+    d.shared_constants = span;
     ++window_.shared_uploads;
     window_.upload_bytes += sizeof(SharedConstants);
   }
-  d.shared_constants = last_shared_span_;
   return true;
 }
 

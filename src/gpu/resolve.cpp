@@ -17,6 +17,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <format>
 
 #include <chrono>
@@ -1891,6 +1892,23 @@ ResolveCache::Summary ResolveCache::Execute(const ResolveRecord& r,
                                                key.width, key.height));
         }
         list->setFramebuffer(framebuffer);
+#if defined(__linux__) && defined(__aarch64__)
+        // CompactPlume folds this into LOAD_OP_CLEAR on the draw. The copy shader
+        // writes every channel without discard. Test host edges, not guest coverage
+        // cells, and leave partial atlas tiles and mip chains on LOAD_OP_LOAD.
+        static const bool fuse_clear = [] {
+          const auto disabled = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value && value[0] == '1' && !value[1];
+          };
+          return !disabled("LARECOMP_NO_TBDR") && !disabled("LARECOMP_NO_TBDR_CLEAR");
+        }();
+        if (fuse_clear && level == 0 && key.levels() == 1 && scissor.left == 0 &&
+            scissor.top == 0 && scissor.right == int32_t(resolution_scale.Edge(key.width)) &&
+            scissor.bottom == int32_t(resolution_scale.Edge(key.height))) {
+          list->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+        }
+#endif
         const plume::RenderViewport viewport(0.0f, 0.0f, float(resolution_scale.Edge(level_width)),
                                              float(resolution_scale.Edge(level_height)));
         list->setViewports(&viewport, 1);

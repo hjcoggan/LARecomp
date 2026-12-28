@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstring>
+
 #include "gfx_preset.h"
 // ===========================================================================
 // MCLA GPU renderer -- the replay of the guest's frames
@@ -17,9 +19,7 @@
 //   key, depth bias and pipeline (pipelines.h) -> viewport and NDC transform
 //   (viewport.h) -> samplers of every fetch constant the shaders read
 //   (samplers.h) and the texture tables -> the three constant buffers
-//   uploaded: VS bank, PS bank (each only when it changed since the last
-//   upload of the frame) and SharedConstants (only when it differs from the
-//   previous draw's).
+//   uploaded. Recent VS, PS and shared blocks reuse immutable frame spans.
 // Record then binds the draw's EDRAM targets (edram.h) and records it; state
 // already bound in the list is not bound again. Clears are recorded from
 // their records. The texture tables name the bindless slots the
@@ -688,9 +688,45 @@ class Scene {
   void ForgetDeviceUploads() {
     device_uploads_.clear();
     last_device_upload_.Forget();
+    recent_vs_.Reset();
+    recent_ps_.Reset();
+    recent_shared_.Reset();
   }
-  SharedConstants last_shared_{};
-  UploadSpan last_shared_span_;
+  // Compare CPU shadows, never write-combined upload memory. Evicting a
+  // shadow leaves its immutable GPU span valid for already recorded draws.
+  template <class Block>
+  struct RecentUploads {
+    struct Entry {
+      Block bytes;
+      UploadSpan span;
+      uint64_t hash;
+    };
+    std::array<Entry, 8> entries;
+    size_t count = 0, next = 0, last = 0;
+    void Reset() { count = next = last = 0; }
+    UploadSpan Find(const Block& block, uint64_t hash) {
+      for (size_t i = 0; i < count; ++i) {
+        const size_t index = last + i < count ? last + i : last + i - count;
+        const Entry& entry = entries[index];
+        if (entry.hash == hash && std::memcmp(&entry.bytes, &block, sizeof(block)) == 0) {
+          last = index;
+          return entry.span;
+        }
+      }
+      return {};
+    }
+    Block& Insert(UploadSpan span, uint64_t hash) {
+      last = next;
+      next = (next + 1) % entries.size();
+      if (count < entries.size()) ++count;
+      entries[last].span = span;
+      entries[last].hash = hash;
+      return entries[last].bytes;
+    }
+    const Block& Last() const { return entries[last].bytes; }
+  };
+  RecentUploads<decltype(ConstantBanks::Banks::vs)> recent_vs_, recent_ps_;
+  RecentUploads<SharedConstants> recent_shared_;
   VariantConstantsUpload<SharedConstants, UploadSpan> variant_uploads_;
   ui_sharp::Census ui_sharp_census_;
   uint64_t draws_since_flush_ = 0;
